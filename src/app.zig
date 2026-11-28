@@ -514,7 +514,7 @@ pub const App = struct {
             return;
         }
         if (std.mem.eql(u8, name, "help") or std.mem.eql(u8, name, "?")) {
-            self.setStatus("commands: g addr | b addr | x addr | s | n | f | c | reset | quit");
+            self.setStatus("commands: g addr | b addr | x addr | patch addr hex | s | n | f | c | reset | quit");
             return;
         }
         if (std.mem.eql(u8, name, "g") or std.mem.eql(u8, name, "goto") or std.mem.eql(u8, name, "seek")) {
@@ -541,6 +541,32 @@ pub const App = struct {
             self.toggleBreakpointAt(addr) catch |err| self.setStatusFmt("breakpoint failed: {s}", .{@errorName(err)});
             return;
         }
+        if (std.mem.eql(u8, name, "patch") or std.mem.eql(u8, name, "p")) {
+            const addr_s = it.next() orelse {
+                self.setStatus("usage: patch <address> <hex bytes>");
+                return;
+            };
+            const hex = it.next() orelse {
+                self.setStatus("usage: patch <address> <hex bytes>");
+                return;
+            };
+            const addr = self.parseAddress(addr_s) orelse {
+                self.setStatusFmt("unknown address: {s}", .{addr_s});
+                return;
+            };
+            var bytes: [64]u8 = undefined;
+            const count = parseHexBytes(hex, &bytes) orelse {
+                self.setStatus("invalid hex bytes");
+                return;
+            };
+            const written = self.dbg.writeMemory(addr, bytes[0..count]) catch |err| {
+                self.setStatusFmt("patch failed: {s}", .{@errorName(err)});
+                return;
+            };
+            self.setStatusFmt("patched {d} byte(s) at 0x{x}", .{ written, addr });
+            return;
+        }
+
         if (std.mem.eql(u8, name, "x") or std.mem.eql(u8, name, "dump")) {
             const arg = it.next();
             const addr = if (arg) |a| self.parseAddress(a) orelse {
@@ -558,12 +584,15 @@ pub const App = struct {
 
     fn parseAddress(self: *App, s: []const u8) ?u64 {
         if (s.len == 0) return null;
-        if (std.mem.startsWith(u8, s, "0x") or std.mem.startsWith(u8, s, "0X")) {
-            return std.fmt.parseInt(u64, s[2..], 16) catch null;
+        const text = if (s[0] == '$') s[1..] else s;
+        if (text.len == 0) return null;
+        if (self.registerValue(text)) |value| return value;
+        if (std.mem.startsWith(u8, text, "0x") or std.mem.startsWith(u8, text, "0X")) {
+            return std.fmt.parseInt(u64, text[2..], 16) catch null;
         }
-        if (std.mem.indexOfScalar(u8, s, '+')) |plus| {
-            const sym_name = s[0..plus];
-            const off_s = s[plus + 1 ..];
+        if (std.mem.indexOfScalar(u8, text, '+')) |plus| {
+            const sym_name = text[0..plus];
+            const off_s = text[plus + 1 ..];
             const sym_off = self.elf.lookupAddress(sym_name) orelse return null;
             const extra = if (std.mem.startsWith(u8, off_s, "0x"))
                 std.fmt.parseInt(u64, off_s[2..], 16) catch return null
@@ -571,11 +600,34 @@ pub const App = struct {
                 std.fmt.parseInt(u64, off_s, 10) catch return null;
             return self.base + sym_off + extra;
         }
-        if (std.ascii.isDigit(s[0])) {
-            return std.fmt.parseInt(u64, s, 10) catch null;
+        if (std.ascii.isDigit(text[0])) {
+            return std.fmt.parseInt(u64, text, 10) catch null;
         }
-        const off = self.elf.lookupAddress(s) orelse return null;
+        const off = self.elf.lookupAddress(text) orelse return null;
         return self.base + off;
+    }
+
+    fn registerValue(self: *App, name: []const u8) ?u64 {
+        const r = self.dbg.regs;
+        if (std.mem.eql(u8, name, "rax")) return r.rax;
+        if (std.mem.eql(u8, name, "rbx")) return r.rbx;
+        if (std.mem.eql(u8, name, "rcx")) return r.rcx;
+        if (std.mem.eql(u8, name, "rdx")) return r.rdx;
+        if (std.mem.eql(u8, name, "rsi")) return r.rsi;
+        if (std.mem.eql(u8, name, "rdi")) return r.rdi;
+        if (std.mem.eql(u8, name, "rbp")) return r.rbp;
+        if (std.mem.eql(u8, name, "rsp")) return r.rsp;
+        if (std.mem.eql(u8, name, "rip")) return r.rip;
+        if (std.mem.eql(u8, name, "r8")) return r.r8;
+        if (std.mem.eql(u8, name, "r9")) return r.r9;
+        if (std.mem.eql(u8, name, "r10")) return r.r10;
+        if (std.mem.eql(u8, name, "r11")) return r.r11;
+        if (std.mem.eql(u8, name, "r12")) return r.r12;
+        if (std.mem.eql(u8, name, "r13")) return r.r13;
+        if (std.mem.eql(u8, name, "r14")) return r.r14;
+        if (std.mem.eql(u8, name, "r15")) return r.r15;
+        if (std.mem.eql(u8, name, "eflags") or std.mem.eql(u8, name, "rflags")) return r.eflags;
+        return null;
     }
 
     fn setStatus(self: *App, text: []const u8) void {
@@ -770,9 +822,15 @@ pub const App = struct {
                 insn.mnemonic(),
             }) catch "??";
 
-            if (is_selected and line.len < line_buf.len) {
+            if (line.len < line_buf.len) {
                 var label_buf: [128]u8 = undefined;
-                const label = self.symbolLabel(addr, &label_buf);
+                var label: []const u8 = "";
+                if (insn.target) |target| {
+                    label = self.symbolLabel(target, &label_buf);
+                }
+                if (label.len == 0 and is_selected) {
+                    label = self.symbolLabel(addr, &label_buf);
+                }
                 if (label.len > 0) {
                     const extra = std.fmt.bufPrint(line_buf[line.len..], "  ; {s}", .{label}) catch "";
                     line = line_buf[0 .. line.len + extra.len];
@@ -1009,3 +1067,21 @@ pub const App = struct {
     }
 };
 
+fn parseHexBytes(text: []const u8, out: []u8) ?usize {
+    var buf: [128]u8 = undefined;
+    var n: usize = 0;
+    for (text) |c| {
+        if (c == ' ' or c == '\t' or c == ',') continue;
+        if (n >= buf.len) return null;
+        buf[n] = c;
+        n += 1;
+    }
+    if (n == 0 or n % 2 != 0) return null;
+    const count = n / 2;
+    if (count > out.len) return null;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        out[i] = std.fmt.parseInt(u8, buf[i * 2 .. i * 2 + 2], 16) catch return null;
+    }
+    return count;
+}

@@ -454,7 +454,11 @@ pub const Debugger = struct {
             if (n == 0) break;
             total += n;
         }
-        return data[0..total];
+        if (total == 0) {
+            allocator.free(data);
+            return data[0..0];
+        }
+        return try allocator.realloc(data, total);
     }
 };
 
