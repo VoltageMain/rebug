@@ -91,6 +91,7 @@ pub const Debugger = struct {
         path: [*:0]const u8,
         argv: [*:null]const ?[*:0]const u8,
         envp: [*:null]const ?[*:0]const u8,
+        output_fd: linux.fd_t,
     ) !void {
         const rc = linux.fork();
         if (linux.errno(rc) != .SUCCESS) return Error.ForkFailed;
@@ -99,6 +100,18 @@ pub const Debugger = struct {
         if (pid == 0) {
             const trace = linux.ptrace(linux.PTRACE.TRACEME, 0, 0, 0, 0);
             if (linux.errno(trace) != .SUCCESS) linux.exit(127);
+
+            const devnull = linux.openat(linux.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDONLY }, 0);
+            if (linux.errno(devnull) == .SUCCESS) {
+                _ = linux.dup2(@intCast(devnull), linux.STDIN_FILENO);
+                if (devnull > 2) _ = linux.close(@intCast(devnull));
+            }
+            if (output_fd >= 0) {
+                _ = linux.dup2(output_fd, linux.STDOUT_FILENO);
+                _ = linux.dup2(output_fd, linux.STDERR_FILENO);
+                if (output_fd > 2) _ = linux.close(output_fd);
+            }
+
             _ = linux.execve(path, argv, envp);
             linux.exit(127);
         }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const linux = std.os.linux;
 const term = @import("term.zig");
 const debugger = @import("debugger.zig");
 const elfmod = @import("elf.zig");
@@ -31,6 +32,11 @@ pub const App = struct {
     status: [256]u8 = @splat(0),
     status_len: usize = 0,
 
+    out_fd: linux.fd_t = -1,
+    console: [8192]u8 = @splat(0),
+    console_len: usize = 0,
+    show_console: bool = false,
+
     running: bool = true,
     size: term.Size = .{},
 
@@ -52,7 +58,24 @@ pub const App = struct {
         var dbg = debugger.Debugger.init();
         errdefer dbg.deinit(allocator);
 
-        try dbg.spawn(target.ptr, argv, envp);
+        var pipe_fds = [2]linux.fd_t{ -1, -1 };
+        if (linux.errno(linux.pipe(&pipe_fds)) == .SUCCESS) {
+            const fl = linux.fcntl(pipe_fds[0], linux.F.GETFL, 0);
+            if (linux.errno(fl) == .SUCCESS) {
+                const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
+                _ = linux.fcntl(pipe_fds[0], linux.F.SETFL, fl | nonblock);
+            }
+        }
+        errdefer {
+            if (pipe_fds[0] >= 0) _ = linux.close(pipe_fds[0]);
+            if (pipe_fds[1] >= 0) _ = linux.close(pipe_fds[1]);
+        }
+
+        try dbg.spawn(target.ptr, argv, envp, pipe_fds[1]);
+        if (pipe_fds[1] >= 0) {
+            _ = linux.close(pipe_fds[1]);
+            pipe_fds[1] = -1;
+        }
 
         var app = App{
             .allocator = allocator,
@@ -61,6 +84,7 @@ pub const App = struct {
             .elf_data = data,
             .elf = elf,
             .target = target,
+            .out_fd = pipe_fds[0],
         };
         app.size = terminal.size;
         app.base = app.findBase() orelse 0;
@@ -102,6 +126,10 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        if (self.out_fd >= 0) {
+            _ = linux.close(self.out_fd);
+            self.out_fd = -1;
+        }
         if (self.dbg.pid > 0 and self.dbg.state != .exited and self.dbg.state != .signalled) {
             self.dbg.kill();
         }
@@ -174,13 +202,14 @@ pub const App = struct {
                 ':' => self.startCommand(""),
                 'x' => self.startCommand("x "),
                 'r' => self.resetView(),
+                'o' => self.show_console = !self.show_console,
                 'j' => self.moveDown(),
                 'k' => self.moveUp(),
                 'J' => self.pageDown(),
                 'K' => self.pageUp(),
                 'h' => self.setFocus(.disasm),
                 'l' => self.setFocus(.hex),
-                '?' => self.setStatus("s step  n next  f finish  c continue  b break  g goto  : cmd  Tab focus  q quit"),
+                '?' => self.setStatus("s step  n next  f finish  c continue  b break  g goto  o console  : cmd  q quit"),
                 else => {},
             },
             .ctrl => |c| switch (c) {
@@ -403,6 +432,7 @@ pub const App = struct {
         self.render() catch {};
 
         while (true) {
+            self.pumpOutput();
             const res = self.dbg.pollStop() catch |err| {
                 self.setStatusFmt("wait failed: {s}", .{@errorName(err)});
                 return;
@@ -763,11 +793,17 @@ pub const App = struct {
             return;
         }
 
+        self.pumpOutput();
+
         const l = self.layout();
         self.drawHeader(l);
         self.drawDisasm(l);
         self.drawRegisters(l);
-        self.drawHex(l);
+        if (self.show_console) {
+            self.drawConsole(l);
+        } else {
+            self.drawHex(l);
+        }
         self.drawStatus(l);
         self.drawHelp(l);
 
@@ -1101,6 +1137,83 @@ pub const App = struct {
         }
     }
 
+    fn pumpOutput(self: *App) void {
+        if (self.out_fd < 0) return;
+        var buf: [1024]u8 = undefined;
+        while (true) {
+            const rc = linux.read(self.out_fd, &buf, buf.len);
+            if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+            const n: usize = rc;
+            if (n >= self.console.len) {
+                @memcpy(self.console[0..], buf[n - self.console.len .. n]);
+                self.console_len = self.console.len;
+                continue;
+            }
+            if (self.console_len + n > self.console.len) {
+                const drop = self.console_len + n - self.console.len;
+                const keep = self.console_len - drop;
+                std.mem.copyForwards(u8, self.console[0..keep], self.console[drop..self.console_len]);
+                self.console_len = keep;
+            }
+            @memcpy(self.console[self.console_len..][0..n], buf[0..n]);
+            self.console_len += n;
+        }
+    }
+
+    fn drawConsole(self: *App, l: Layout) void {
+        const s = &self.screen;
+        s.fg(term.Color.gray);
+        s.box(l.bottom_y, 0, l.width, l.bottom_h);
+        s.fg(term.Color.bright_white);
+        s.at(l.bottom_y, 2, " Console ");
+        s.reset();
+
+        const inner_w: usize = if (l.width > 2) l.width - 2 else 0;
+        const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
+        if (inner_w == 0 or inner_h == 0) return;
+
+        if (self.console_len == 0) {
+            s.moveTo(l.bottom_y + 1, 1);
+            s.fg(term.Color.dim);
+            s.raw("(no output)");
+            s.reset();
+            return;
+        }
+
+        var start: usize = 0;
+        var seen: usize = 0;
+        var idx = self.console_len;
+        while (idx > 0) {
+            idx -= 1;
+            if (self.console[idx] == '\n') {
+                seen += 1;
+                if (seen > inner_h) {
+                    start = idx + 1;
+                    break;
+                }
+            }
+        }
+
+        var row: usize = 0;
+        var line_start = start;
+        while (row < inner_h and line_start <= self.console_len) {
+            const nl = std.mem.indexOfScalarPos(u8, self.console[0..self.console_len], line_start, '\n');
+            const line_end = nl orelse self.console_len;
+            var text = self.console[line_start..line_end];
+            if (text.len > 0 and text[text.len - 1] == '\r') text = text[0 .. text.len - 1];
+
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            s.fg(term.Color.bright_white);
+            const shown = @min(text.len, inner_w);
+            s.raw(text[0..shown]);
+            s.reset();
+
+            row += 1;
+            if (nl == null) break;
+            line_start = nl.? + 1;
+        }
+    }
+
     fn drawStatus(self: *App, l: Layout) void {
         _ = l;
         const s = &self.screen;
@@ -1138,7 +1251,7 @@ pub const App = struct {
         while (i < self.size.cols) : (i += 1) s.raw(" ");
         s.moveTo(row, 1);
         s.fg(term.Color.dim);
-        const help = "s step  n next  f finish  c continue  b break  g goto  x hex  Tab focus  q quit";
+        const help = "s step  n next  f finish  c continue  b break  g goto  x hex  o console  Tab focus  q quit";
         const shown = @min(help.len, self.size.cols - 2);
         s.raw(help[0..shown]);
         s.reset();
