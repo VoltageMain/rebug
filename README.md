@@ -21,6 +21,7 @@ Early development (`0.1.0`). Expect rough edges and an evolving interface.
 - ELF64 symbols, PIE load-base detection and automatic stop at entry point
 - Memory read/write through `/proc/<pid>/mem`
 - Hex navigation and byte patching
+- Captured inferior output in a console pane
 - Symbol names in disassembly and branch annotations
 
 ## Build
@@ -58,6 +59,7 @@ temporary entry breakpoint and stops at the program entry point.
 | `b` | toggle breakpoint at cursor |
 | `g` | go to address or symbol |
 | `x` | open hex view at address |
+| `o` | toggle hex / console pane |
 | `:` | command prompt |
 | `Tab` | switch disassembly / hex focus |
 | `j` / `k`, arrows | move cursor |
@@ -105,6 +107,7 @@ src/disasm.zig     x86-64 instruction decoder and Intel-syntax formatter
 - Software breakpoints only
 - No DWARF/source-level debugging
 - No multi-thread-aware tracing yet
+- Inferior stdin is connected to `/dev/null`
 
 ## License
 
