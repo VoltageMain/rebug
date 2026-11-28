@@ -1,0 +1,955 @@
+const std = @import("std");
+const term = @import("term.zig");
+const debugger = @import("debugger.zig");
+const elfmod = @import("elf.zig");
+const disasm = @import("disasm.zig");
+
+const Focus = enum {
+    disasm,
+    hex,
+};
+
+pub const App = struct {
+    allocator: std.mem.Allocator,
+    terminal: term.Terminal,
+    screen: term.Screen = .{},
+    dbg: debugger.Debugger = .{},
+    elf_data: []u8,
+    elf: elfmod.Elf,
+    target: [:0]const u8,
+    base: u64 = 0,
+    entry: u64 = 0,
+
+    focus: Focus = .disasm,
+    cursor: u64 = 0,
+    hex_addr: u64 = 0,
+
+    cmd: [256]u8 = @splat(0),
+    cmd_len: usize = 0,
+    cmd_active: bool = false,
+
+    status: [256]u8 = @splat(0),
+    status_len: usize = 0,
+
+    running: bool = true,
+    size: term.Size = .{},
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        target: [:0]const u8,
+        argv: [*:null]const ?[*:0]const u8,
+        envp: [*:null]const ?[*:0]const u8,
+    ) !App {
+        var terminal = try term.Terminal.init();
+        errdefer terminal.deinit();
+
+        const data = try debugger.Debugger.readFileAlloc(allocator, target, 256 * 1024 * 1024);
+        errdefer allocator.free(data);
+
+        var elf = try elfmod.Elf.init(allocator, data);
+        errdefer elf.deinit(allocator);
+
+        var dbg = debugger.Debugger.init();
+        errdefer dbg.deinit(allocator);
+
+        try dbg.spawn(target.ptr, argv, envp);
+
+        var app = App{
+            .allocator = allocator,
+            .terminal = terminal,
+            .dbg = dbg,
+            .elf_data = data,
+            .elf = elf,
+            .target = target,
+        };
+        app.size = terminal.size;
+        app.base = app.findBase() orelse 0;
+        app.entry = app.base + app.elf.entry;
+
+        try app.runToEntry();
+
+        app.cursor = if (app.dbg.state == .stopped) app.dbg.regs.rip else app.entry;
+        app.hex_addr = app.cursor & ~@as(u64, 0xF);
+
+        if (app.dbg.state == .stopped) {
+            app.setStatusFmt("stopped at 0x{x}", .{app.dbg.regs.rip});
+        } else {
+            app.describeStop(.none);
+        }
+
+        return app;
+    }
+
+    fn runToEntry(self: *App) !void {
+        if (self.dbg.state != .stopped) return;
+        if (self.base == 0 and self.elf.isPie()) {
+            self.setStatus("could not resolve load base; staying at loader entry");
+            return;
+        }
+        if (self.dbg.regs.rip == self.entry) return;
+
+        _ = self.dbg.toggleBreakpoint(self.allocator, self.entry) catch {
+            self.setStatus("could not set entry breakpoint");
+            return;
+        };
+        const reason = self.dbg.cont() catch {
+            self.setStatus("could not continue to entry point");
+            return;
+        };
+        self.dbg.removeBreakpoint(self.entry) catch {};
+        self.dbg.pending_hit = null;
+        self.describeStop(reason);
+    }
+
+    pub fn deinit(self: *App) void {
+        if (self.dbg.pid > 0 and self.dbg.state != .exited and self.dbg.state != .signalled) {
+            self.dbg.kill();
+        }
+        self.dbg.deinit(self.allocator);
+        self.elf.deinit(self.allocator);
+        self.allocator.free(self.elf_data);
+        self.allocator.free(self.target);
+        self.terminal.deinit();
+    }
+
+    pub fn run(self: *App) !void {
+        self.terminal.enterAlternate();
+        defer self.terminal.leaveAlternate();
+
+        try self.render();
+        while (self.running) {
+            const key = self.terminal.readKey();
+            self.handleKey(key) catch |err| {
+                self.setStatusFmt("error: {s}", .{@errorName(err)});
+            };
+            if (self.running) try self.render();
+        }
+    }
+
+    fn findBase(self: *App) ?u64 {
+        if (!self.elf.isPie()) return 0;
+
+        var path_buf: [64]u8 = @splat(0);
+        const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/maps", .{self.dbg.pid}) catch return null;
+        const maps = debugger.Debugger.readFileAlloc(self.allocator, path, 16 * 1024 * 1024) catch return null;
+        defer self.allocator.free(maps);
+
+        const target_name = std.fs.path.basename(self.target);
+        var lines = std.mem.splitScalar(u8, maps, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            var fields = std.mem.tokenizeAny(u8, line, " \t");
+            const range = fields.next() orelse continue;
+            _ = fields.next() orelse continue;
+            const offset = fields.next() orelse continue;
+            _ = fields.next() orelse continue;
+            _ = fields.next() orelse continue;
+            const pathname = std.mem.trim(u8, fields.rest(), " \t");
+            if (pathname.len == 0) continue;
+            const name = std.fs.path.basename(pathname);
+            if (!std.mem.eql(u8, name, target_name)) continue;
+            if (!std.mem.eql(u8, offset, "00000000")) continue;
+
+            const dash = std.mem.indexOfScalar(u8, range, '-') orelse continue;
+            return std.fmt.parseInt(u64, range[0..dash], 16) catch null;
+        }
+        return null;
+    }
+
+    fn handleKey(self: *App, key: term.Key) !void {
+        if (self.cmd_active) {
+            self.handleCommandKey(key);
+            return;
+        }
+
+        switch (key) {
+            .char => |c| switch (c) {
+                'q' => self.running = false,
+                's' => try self.doStep(),
+                'c' => try self.doContinue(),
+                'b' => try self.toggleBreakpointAt(self.cursor),
+                'g' => self.startCommand("g "),
+                ':' => self.startCommand(""),
+                'x' => self.startCommand("x "),
+                'r' => self.resetView(),
+                'j' => self.moveDown(),
+                'k' => self.moveUp(),
+                'J' => self.pageDown(),
+                'K' => self.pageUp(),
+                'h' => self.setFocus(.disasm),
+                'l' => self.setFocus(.hex),
+                '?' => self.setStatus("s step  c continue  b break  g goto  : cmd  Tab focus  q quit"),
+                else => {},
+            },
+            .ctrl => |c| switch (c) {
+                3, 4 => self.running = false,
+                else => {},
+            },
+            .up => if (self.focus == .disasm) self.moveUp() else self.hexMove(-1),
+            .down => if (self.focus == .disasm) self.moveDown() else self.hexMove(1),
+            .left => self.hexMove(-1),
+            .right => self.hexMove(1),
+            .page_up => if (self.focus == .disasm) self.pageUp() else self.hexPage(-1),
+            .page_down => if (self.focus == .disasm) self.pageDown() else self.hexPage(1),
+            .home => {
+                self.cursor = self.entry;
+                self.hex_addr = self.cursor & ~@as(u64, 0xF);
+            },
+            .end => {
+                if (self.dbg.state == .stopped) {
+                    self.cursor = self.dbg.regs.rip;
+                    self.hex_addr = self.cursor & ~@as(u64, 0xF);
+                }
+            },
+            .tab, .backtab => self.setFocus(if (self.focus == .disasm) .hex else .disasm),
+            .enter => try self.doStep(),
+            .escape => self.setFocus(.disasm),
+            else => {},
+        }
+    }
+
+    fn setFocus(self: *App, focus: Focus) void {
+        self.focus = focus;
+        if (focus == .hex) self.hex_addr = self.cursor & ~@as(u64, 0xF);
+    }
+
+    fn resetView(self: *App) void {
+        if (self.dbg.state == .stopped) {
+            self.cursor = self.dbg.regs.rip;
+        } else {
+            self.cursor = self.entry;
+        }
+        self.hex_addr = self.cursor & ~@as(u64, 0xF);
+        self.focus = .disasm;
+    }
+
+    fn moveDown(self: *App) void {
+        self.cursor = self.nextInstruction(self.cursor);
+        self.hex_addr = self.cursor & ~@as(u64, 0xF);
+    }
+
+    fn moveUp(self: *App) void {
+        self.cursor = self.previousInstruction(self.cursor);
+        self.hex_addr = self.cursor & ~@as(u64, 0xF);
+    }
+
+    fn pageDown(self: *App) void {
+        var i: usize = 0;
+        const n = self.disasmRows();
+        while (i < n) : (i += 1) self.moveDown();
+    }
+
+    fn pageUp(self: *App) void {
+        var i: usize = 0;
+        const n = self.disasmRows();
+        while (i < n) : (i += 1) self.moveUp();
+    }
+
+    fn hexMove(self: *App, delta: i64) void {
+        if (delta < 0) {
+            const d: u64 = @intCast(-delta);
+            self.hex_addr -|= d;
+        } else {
+            self.hex_addr +|= @intCast(delta);
+        }
+        self.focus = .hex;
+    }
+
+    fn hexPage(self: *App, dir: i64) void {
+        const row_bytes = self.bytesPerHexRow();
+        const step = row_bytes * self.hexRows();
+        if (dir < 0) {
+            self.hex_addr -|= step;
+        } else {
+            self.hex_addr +|= step;
+        }
+        self.focus = .hex;
+    }
+
+    fn nextInstruction(self: *App, addr: u64) u64 {
+        var bytes: [16]u8 = undefined;
+        const n = self.dbg.readMemory(addr, &bytes) catch return addr + 1;
+        if (n == 0) return addr + 1;
+        const insn = disasm.decode(bytes[0..n], addr) catch return addr + 1;
+        return addr + insn.length;
+    }
+
+    fn previousInstruction(self: *App, addr: u64) u64 {
+        if (addr == 0) return 0;
+        const start = self.symbolStart(addr) orelse (addr -| 256);
+        var a = start;
+        var prev = start;
+        var guard: usize = 0;
+        while (a < addr and guard < 4096) : (guard += 1) {
+            var bytes: [16]u8 = undefined;
+            const n = self.dbg.readMemory(a, &bytes) catch break;
+            if (n == 0) break;
+            const insn = disasm.decode(bytes[0..n], a) catch break;
+            if (a + insn.length > addr) return a;
+            if (a + insn.length == addr) return a;
+            prev = a;
+            a += insn.length;
+        }
+        if (prev == addr) return addr -| 1;
+        return prev;
+    }
+
+    fn symbolStart(self: *App, addr: u64) ?u64 {
+        const rel = addr -| self.base;
+        const sym = self.elf.lookupName(rel) orelse return null;
+        return self.base + sym.value;
+    }
+
+    fn symbolLabel(self: *App, addr: u64, buf: []u8) []const u8 {
+        const rel = addr -| self.base;
+        const sym = self.elf.lookupName(rel) orelse return "";
+        const off = rel - sym.value;
+        if (off == 0) {
+            return std.fmt.bufPrint(buf, "{s}", .{sym.name}) catch "";
+        }
+        return std.fmt.bufPrint(buf, "{s}+0x{x}", .{ sym.name, off }) catch "";
+    }
+
+    fn doStep(self: *App) !void {
+        if (self.dbg.state != .stopped) {
+            self.setStatus("process is not running");
+            return;
+        }
+        const reason = try self.dbg.step();
+        self.afterStop(reason);
+    }
+
+    fn doContinue(self: *App) !void {
+        if (self.dbg.state != .stopped) {
+            self.setStatus("process is not running");
+            return;
+        }
+
+        try self.dbg.resumeAsync(0);
+        self.setStatus("running - Ctrl-C to interrupt");
+        self.render() catch {};
+
+        while (true) {
+            const res = self.dbg.pollStop() catch |err| {
+                self.setStatusFmt("wait failed: {s}", .{@errorName(err)});
+                return;
+            };
+            if (res == .done) break;
+
+            if (self.terminal.readKeyTimeout(40)) |key| {
+                switch (key) {
+                    .ctrl => |c| {
+                        if (c == 3) {
+                            self.dbg.interrupt();
+                            self.setStatus("interrupting...");
+                        }
+                    },
+                    .char => |c| {
+                        if (c == 'q') {
+                            self.running = false;
+                            self.dbg.interrupt();
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+
+        const reason = try self.dbg.stopReason();
+        self.afterStop(reason);
+    }
+
+    fn afterStop(self: *App, reason: debugger.StopReason) void {
+        if (self.dbg.state == .stopped) {
+            self.cursor = self.dbg.regs.rip;
+            self.hex_addr = self.cursor & ~@as(u64, 0xF);
+        }
+        self.describeStop(reason);
+    }
+
+    fn describeStop(self: *App, reason: debugger.StopReason) void {
+        switch (reason) {
+            .breakpoint => |addr| self.setStatusFmt("breakpoint hit at 0x{x}", .{addr}),
+            .step => self.setStatusFmt("stepped to 0x{x}", .{self.dbg.regs.rip}),
+            .signal => |sig| {
+                if (sig == 19) {
+                    self.setStatusFmt("interrupted at 0x{x}", .{self.dbg.regs.rip});
+                } else {
+                    self.setStatusFmt("signal {d} at 0x{x}", .{ sig, self.dbg.regs.rip });
+                }
+            },
+            .exited => |code| self.setStatusFmt("process exited with code {d}", .{code}),
+            .signalled => |sig| self.setStatusFmt("process terminated by signal {d}", .{sig}),
+            .none => {
+                if (self.dbg.state == .exited) {
+                    self.setStatusFmt("process exited with code {d}", .{self.dbg.exit_code});
+                } else if (self.dbg.state == .signalled) {
+                    self.setStatusFmt("process terminated by signal {d}", .{self.dbg.term_signal});
+                }
+            },
+        }
+    }
+
+    fn toggleBreakpointAt(self: *App, addr: u64) !void {
+        const enabled = try self.dbg.toggleBreakpoint(self.allocator, addr);
+        if (enabled) {
+            self.setStatusFmt("breakpoint set at 0x{x}", .{addr});
+        } else {
+            self.setStatusFmt("breakpoint cleared at 0x{x}", .{addr});
+        }
+    }
+
+    fn startCommand(self: *App, prefix: []const u8) void {
+        self.cmd_active = true;
+        self.cmd_len = @min(prefix.len, self.cmd.len);
+        @memcpy(self.cmd[0..self.cmd_len], prefix[0..self.cmd_len]);
+    }
+
+    fn handleCommandKey(self: *App, key: term.Key) void {
+        switch (key) {
+            .char => |c| {
+                if (self.cmd_len < self.cmd.len) {
+                    self.cmd[self.cmd_len] = c;
+                    self.cmd_len += 1;
+                }
+            },
+            .backspace => {
+                if (self.cmd_len > 0) self.cmd_len -= 1;
+            },
+            .enter => {
+                self.cmd_active = false;
+                self.executeCommand(self.cmd[0..self.cmd_len]);
+                self.cmd_len = 0;
+            },
+            .escape => {
+                self.cmd_active = false;
+                self.cmd_len = 0;
+            },
+            .ctrl => |c| switch (c) {
+                3, 21 => {
+                    self.cmd_active = false;
+                    self.cmd_len = 0;
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    fn executeCommand(self: *App, line: []const u8) void {
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        const name = it.next() orelse return;
+
+        if (std.mem.eql(u8, name, "q") or std.mem.eql(u8, name, "quit") or std.mem.eql(u8, name, "exit")) {
+            self.running = false;
+            return;
+        }
+        if (std.mem.eql(u8, name, "s") or std.mem.eql(u8, name, "step") or std.mem.eql(u8, name, "si")) {
+            self.doStep() catch |err| self.setStatusFmt("step failed: {s}", .{@errorName(err)});
+            return;
+        }
+        if (std.mem.eql(u8, name, "c") or std.mem.eql(u8, name, "continue") or std.mem.eql(u8, name, "run")) {
+            self.doContinue() catch |err| self.setStatusFmt("continue failed: {s}", .{@errorName(err)});
+            return;
+        }
+        if (std.mem.eql(u8, name, "r") or std.mem.eql(u8, name, "reset")) {
+            self.resetView();
+            self.setStatusFmt("view reset to 0x{x}", .{self.cursor});
+            return;
+        }
+        if (std.mem.eql(u8, name, "help") or std.mem.eql(u8, name, "?")) {
+            self.setStatus("commands: g addr | b addr | x addr | s | c | reset | quit");
+            return;
+        }
+        if (std.mem.eql(u8, name, "g") or std.mem.eql(u8, name, "goto") or std.mem.eql(u8, name, "seek")) {
+            const arg = it.next() orelse {
+                self.setStatus("usage: g <address|symbol>");
+                return;
+            };
+            const addr = self.parseAddress(arg) orelse {
+                self.setStatusFmt("unknown address: {s}", .{arg});
+                return;
+            };
+            self.cursor = addr;
+            self.hex_addr = addr & ~@as(u64, 0xF);
+            self.focus = .disasm;
+            self.setStatusFmt("view at 0x{x}", .{addr});
+            return;
+        }
+        if (std.mem.eql(u8, name, "b") or std.mem.eql(u8, name, "break")) {
+            const arg = it.next();
+            const addr = if (arg) |a| self.parseAddress(a) orelse {
+                self.setStatusFmt("unknown address: {s}", .{a});
+                return;
+            } else self.cursor;
+            self.toggleBreakpointAt(addr) catch |err| self.setStatusFmt("breakpoint failed: {s}", .{@errorName(err)});
+            return;
+        }
+        if (std.mem.eql(u8, name, "x") or std.mem.eql(u8, name, "dump")) {
+            const arg = it.next();
+            const addr = if (arg) |a| self.parseAddress(a) orelse {
+                self.setStatusFmt("unknown address: {s}", .{a});
+                return;
+            } else self.hex_addr;
+            self.hex_addr = addr;
+            self.focus = .hex;
+            self.setStatusFmt("hex view at 0x{x}", .{addr});
+            return;
+        }
+
+        self.setStatusFmt("unknown command: {s}", .{name});
+    }
+
+    fn parseAddress(self: *App, s: []const u8) ?u64 {
+        if (s.len == 0) return null;
+        if (std.mem.startsWith(u8, s, "0x") or std.mem.startsWith(u8, s, "0X")) {
+            return std.fmt.parseInt(u64, s[2..], 16) catch null;
+        }
+        if (std.mem.indexOfScalar(u8, s, '+')) |plus| {
+            const sym_name = s[0..plus];
+            const off_s = s[plus + 1 ..];
+            const sym_off = self.elf.lookupAddress(sym_name) orelse return null;
+            const extra = if (std.mem.startsWith(u8, off_s, "0x"))
+                std.fmt.parseInt(u64, off_s[2..], 16) catch return null
+            else
+                std.fmt.parseInt(u64, off_s, 10) catch return null;
+            return self.base + sym_off + extra;
+        }
+        if (std.ascii.isDigit(s[0])) {
+            return std.fmt.parseInt(u64, s, 10) catch null;
+        }
+        const off = self.elf.lookupAddress(s) orelse return null;
+        return self.base + off;
+    }
+
+    fn setStatus(self: *App, text: []const u8) void {
+        self.status_len = @min(text.len, self.status.len);
+        @memcpy(self.status[0..self.status_len], text[0..self.status_len]);
+    }
+
+    fn setStatusFmt(self: *App, comptime fmt: []const u8, args: anytype) void {
+        const out = std.fmt.bufPrint(&self.status, fmt, args) catch return;
+        self.status_len = out.len;
+    }
+
+    fn disasmRows(self: *App) usize {
+        const lay = self.layout();
+        if (lay.top_h < 3) return 1;
+        return lay.top_h - 2;
+    }
+
+    fn hexRows(self: *App) usize {
+        const lay = self.layout();
+        if (lay.bottom_h < 3) return 1;
+        return lay.bottom_h - 2;
+    }
+
+    fn bytesPerHexRow(self: *App) usize {
+        const lay = self.layout();
+        const inner = lay.width - 2;
+        if (inner >= 85) return 16;
+        if (inner >= 53) return 8;
+        return 4;
+    }
+
+    const Layout = struct {
+        width: u16,
+        height: u16,
+        disasm_w: u16,
+        regs_x: u16,
+        regs_w: u16,
+        top_h: u16,
+        bottom_y: u16,
+        bottom_h: u16,
+    };
+
+    fn layout(self: *App) Layout {
+        const cols = self.size.cols;
+        const rows = self.size.rows;
+        const main_h: u16 = if (rows > 5) rows - 3 else 2;
+        var disasm_w: u16 = cols * 65 / 100;
+        if (disasm_w < 40) disasm_w = if (cols > 44) 40 else cols / 2;
+        if (disasm_w >= cols) disasm_w = cols - 1;
+        var top_h: u16 = main_h * 68 / 100;
+        if (top_h < 8) top_h = main_h / 2;
+        if (top_h >= main_h) top_h = main_h - 1;
+        return .{
+            .width = cols,
+            .height = rows,
+            .disasm_w = disasm_w,
+            .regs_x = disasm_w,
+            .regs_w = cols - disasm_w,
+            .top_h = top_h,
+            .bottom_y = 1 + top_h,
+            .bottom_h = main_h - top_h,
+        };
+    }
+
+    fn render(self: *App) !void {
+        self.size = self.terminal.updateSize();
+        const s = &self.screen;
+        s.clear();
+
+        s.raw("\x1b[?25l");
+        s.raw("\x1b[H\x1b[2J");
+
+        if (self.size.rows < 10 or self.size.cols < 40) {
+            s.moveTo(0, 0);
+            s.raw("terminal too small");
+            try self.finishFrame();
+            return;
+        }
+
+        const l = self.layout();
+        self.drawHeader(l);
+        self.drawDisasm(l);
+        self.drawRegisters(l);
+        self.drawHex(l);
+        self.drawStatus(l);
+        self.drawHelp(l);
+
+        try self.finishFrame();
+    }
+
+    fn finishFrame(self: *App) !void {
+        if (self.cmd_active) {
+            self.screen.raw("\x1b[?25h");
+            const row = self.size.rows - 2;
+            self.screen.moveTo(row, @intCast(2 + self.cmd_len));
+        }
+        self.screen.flush();
+    }
+
+    fn drawHeader(self: *App, l: Layout) void {
+        const s = &self.screen;
+        s.moveTo(0, 0);
+        s.bg(term.Color.bg_selected);
+        s.fg(term.Color.bright_white);
+        s.bold(true);
+        var i: u16 = 0;
+        while (i < l.width) : (i += 1) s.raw(" ");
+        s.moveTo(0, 1);
+        s.raw(" rebug ");
+        s.bold(false);
+        s.fg(term.Color.bright_cyan);
+        s.print("{s}", .{std.fs.path.basename(self.target)});
+        s.reset();
+
+        var info_buf: [96]u8 = undefined;
+        const state_name: []const u8 = switch (self.dbg.state) {
+            .stopped => "stopped",
+            .exited => "exited",
+            .signalled => "signal",
+        };
+        const info = std.fmt.bufPrint(&info_buf, "pid {d}  {s}  rip 0x{x} ", .{
+            self.dbg.pid, state_name, self.dbg.regs.rip,
+        }) catch "";
+        if (info.len < l.width) {
+            s.moveTo(0, l.width - @as(u16, @intCast(info.len)));
+            s.fg(term.Color.gray);
+            s.raw(info);
+            s.reset();
+        }
+    }
+
+    fn drawDisasm(self: *App, l: Layout) void {
+        const s = &self.screen;
+        s.fg(term.Color.gray);
+        s.box(1, 0, l.disasm_w, l.top_h);
+        s.fg(term.Color.bright_white);
+        s.at(1, 2, " Disassembly ");
+        s.reset();
+
+        const inner_w: usize = if (l.disasm_w > 2) l.disasm_w - 2 else 0;
+        const inner_h: usize = if (l.top_h > 2) l.top_h - 2 else 0;
+        const start_row: u16 = 2;
+
+        var addr = self.cursor;
+        var row: usize = 0;
+        while (row < inner_h) : (row += 1) {
+            const is_selected = row == 0;
+            var bytes: [16]u8 = undefined;
+            const n = self.dbg.readMemory(addr, &bytes) catch 0;
+            if (n == 0) {
+                s.moveTo(start_row + @as(u16, @intCast(row)), 1);
+                s.fg(term.Color.dim);
+                s.print("?? 0x{x}", .{addr});
+                s.reset();
+                break;
+            }
+
+            const insn = disasm.decode(bytes[0..n], addr) catch {
+                s.moveTo(start_row + @as(u16, @intCast(row)), 1);
+                if (is_selected) {
+                    s.bg(term.Color.bg_cursor);
+                }
+                s.print("  0x{x:0>16}  {x:0>2}  db", .{ addr, bytes[0] });
+                s.reset();
+                addr += 1;
+                continue;
+            };
+
+            const is_rip = addr == self.dbg.regs.rip;
+            const bp = self.dbg.findBreakpoint(addr);
+            const has_bp = bp != null and bp.?.enabled;
+
+            var line_buf: [256]u8 = undefined;
+
+            var bytes_buf: [32]u8 = @splat(0);
+            var blen: usize = 0;
+            var bi: usize = 0;
+            while (bi < insn.length and bi < 6) : (bi += 1) {
+                const part = std.fmt.bufPrint(bytes_buf[blen..], "{x:0>2} ", .{insn.bytes[bi]}) catch break;
+                blen += part.len;
+            }
+            if (insn.length > 6) {
+                const part = std.fmt.bufPrint(bytes_buf[blen..], "..", .{}) catch "";
+                blen += part.len;
+            }
+
+            var line: []const u8 = std.fmt.bufPrint(&line_buf, "{s}0x{x:0>16}  {s} {s}", .{
+                if (is_rip) "->" else if (has_bp) " *" else "  ",
+                addr,
+                bytes_buf[0..blen],
+                insn.mnemonic(),
+            }) catch "??";
+
+            if (is_selected and line.len < line_buf.len) {
+                var label_buf: [128]u8 = undefined;
+                const label = self.symbolLabel(addr, &label_buf);
+                if (label.len > 0) {
+                    const extra = std.fmt.bufPrint(line_buf[line.len..], "  ; {s}", .{label}) catch "";
+                    line = line_buf[0 .. line.len + extra.len];
+                }
+            }
+
+            s.moveTo(start_row + @as(u16, @intCast(row)), 1);
+            if (is_selected) {
+                s.bg(term.Color.bg_cursor);
+                s.fg(term.Color.bright_white);
+            } else if (is_rip) {
+                s.fg(term.Color.bright_green);
+            } else if (has_bp) {
+                s.fg(term.Color.bright_red);
+            }
+            if (inner_w > 0) {
+                const shown = @min(line.len, inner_w);
+                s.raw(line[0..shown]);
+                if (shown < inner_w) {
+                    var sp: usize = shown;
+                    while (sp < inner_w) : (sp += 1) s.raw(" ");
+                }
+            }
+            s.reset();
+            addr += insn.length;
+        }
+    }
+
+    fn drawRegisters(self: *App, l: Layout) void {
+        const s = &self.screen;
+        if (l.regs_w < 12) return;
+        s.fg(term.Color.gray);
+        s.box(1, l.regs_x, l.regs_w, l.top_h);
+        s.fg(term.Color.bright_white);
+        s.at(1, l.regs_x + 2, " Registers ");
+        s.reset();
+
+        const inner_w: usize = l.regs_w - 2;
+        const inner_h: usize = if (l.top_h > 2) l.top_h - 2 else 0;
+        const two_cols = inner_w >= 47;
+
+        const Entry = struct { name: []const u8, value: u64 };
+        const entries = [_]Entry{
+            .{ .name = "rip", .value = self.dbg.regs.rip },
+            .{ .name = "rsp", .value = self.dbg.regs.rsp },
+            .{ .name = "rbp", .value = self.dbg.regs.rbp },
+            .{ .name = "rax", .value = self.dbg.regs.rax },
+            .{ .name = "rbx", .value = self.dbg.regs.rbx },
+            .{ .name = "rcx", .value = self.dbg.regs.rcx },
+            .{ .name = "rdx", .value = self.dbg.regs.rdx },
+            .{ .name = "rsi", .value = self.dbg.regs.rsi },
+            .{ .name = "rdi", .value = self.dbg.regs.rdi },
+            .{ .name = "r8", .value = self.dbg.regs.r8 },
+            .{ .name = "r9", .value = self.dbg.regs.r9 },
+            .{ .name = "r10", .value = self.dbg.regs.r10 },
+            .{ .name = "r11", .value = self.dbg.regs.r11 },
+            .{ .name = "r12", .value = self.dbg.regs.r12 },
+            .{ .name = "r13", .value = self.dbg.regs.r13 },
+            .{ .name = "r14", .value = self.dbg.regs.r14 },
+            .{ .name = "r15", .value = self.dbg.regs.r15 },
+            .{ .name = "eflags", .value = self.dbg.regs.eflags },
+        };
+
+        const per_line: usize = if (two_cols) 2 else 1;
+        var row: usize = 0;
+        var idx: usize = 0;
+        while (idx < entries.len and row < inner_h) : (idx += per_line) {
+            s.moveTo(2 + @as(u16, @intCast(row)), l.regs_x + 1);
+            var col: usize = 0;
+            while (col < per_line and idx + col < entries.len) : (col += 1) {
+                const e = entries[idx + col];
+                s.fg(term.Color.dim);
+                s.print("{s: <6} ", .{e.name});
+                s.fg(term.Color.bright_white);
+                s.print("{x:0>16}", .{e.value});
+                s.reset();
+                if (col + 1 < per_line) s.raw(" ");
+            }
+            row += 1;
+        }
+
+        if (row < inner_h) {
+            const sep_row = 2 + @as(u16, @intCast(row));
+            s.moveTo(sep_row, l.regs_x + 1);
+            s.fg(term.Color.gray);
+            s.repeat('-', inner_w);
+            s.reset();
+            row += 1;
+        }
+
+        if (row < inner_h) {
+            s.moveTo(2 + @as(u16, @intCast(row)), l.regs_x + 1);
+            s.fg(term.Color.bright_white);
+            s.raw("Stack");
+            s.reset();
+            row += 1;
+        }
+
+        var i: usize = 0;
+        while (row < inner_h and i < 8) : (i += 1) {
+            const addr = self.dbg.regs.rsp +% i * 8;
+            var raw: [8]u8 = undefined;
+            const n = self.dbg.readMemory(addr, &raw) catch 0;
+            var value: u64 = 0;
+            if (n == 8) value = std.mem.readInt(u64, raw[0..8], .little);
+
+            s.moveTo(2 + @as(u16, @intCast(row)), l.regs_x + 1);
+            s.fg(term.Color.dim);
+            s.print("0x{x:0>16}", .{addr});
+            s.fg(term.Color.bright_blue);
+            s.print("  {x:0>16}", .{value});
+            s.reset();
+            row += 1;
+        }
+
+        if (row < inner_h) {
+            var fb: [16]u8 = undefined;
+            var flen: usize = 0;
+            const flags = [_]struct { bit: u6, ch: u8 }{
+                .{ .bit = 0, .ch = 'C' },
+                .{ .bit = 2, .ch = 'P' },
+                .{ .bit = 4, .ch = 'A' },
+                .{ .bit = 6, .ch = 'Z' },
+                .{ .bit = 7, .ch = 'S' },
+                .{ .bit = 9, .ch = 'I' },
+                .{ .bit = 10, .ch = 'D' },
+                .{ .bit = 11, .ch = 'O' },
+            };
+            for (flags) |f| {
+                fb[flen] = if ((self.dbg.regs.eflags >> f.bit) & 1 == 1) f.ch else '-';
+                flen += 1;
+            }
+            s.moveTo(2 + @as(u16, @intCast(row)), l.regs_x + 1);
+            s.fg(term.Color.dim);
+            s.print("flags {s}", .{fb[0..flen]});
+            s.reset();
+        }
+    }
+
+    fn drawHex(self: *App, l: Layout) void {
+        const s = &self.screen;
+        s.fg(term.Color.gray);
+        s.box(l.bottom_y, 0, l.width, l.bottom_h);
+        s.fg(term.Color.bright_white);
+        s.at(l.bottom_y, 2, " Hex ");
+        s.reset();
+
+        const inner_w: usize = l.width - 2;
+        const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
+        const row_bytes = self.bytesPerHexRow();
+        const start = self.hex_addr & ~@as(u64, @intCast(row_bytes - 1));
+
+        var row: usize = 0;
+        while (row < inner_h) : (row += 1) {
+            const addr = start + @as(u64, @intCast(row * row_bytes));
+            var bytes: [16]u8 = @splat(0);
+            const n = self.dbg.readMemory(addr, bytes[0..row_bytes]) catch 0;
+
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            if (self.focus == .hex and addr <= self.hex_addr and self.hex_addr < addr + row_bytes) {
+                s.bg(term.Color.bg_cursor);
+            }
+            s.fg(term.Color.bright_cyan);
+            s.print("0x{x:0>16}", .{addr});
+            s.fg(term.Color.gray);
+            s.raw("  ");
+
+            var i: usize = 0;
+            while (i < row_bytes) : (i += 1) {
+                if (i < n) {
+                    s.fg(term.Color.bright_white);
+                    s.print("{x:0>2} ", .{bytes[i]});
+                } else {
+                    s.fg(term.Color.black);
+                    s.raw("?? ");
+                }
+            }
+            s.fg(term.Color.gray);
+            s.raw(" ");
+            i = 0;
+            while (i < row_bytes) : (i += 1) {
+                const ch: u8 = if (i < n) bytes[i] else ' ';
+                if (ch >= 0x20 and ch < 0x7F) {
+                    s.fg(term.Color.bright_green);
+                    s.raw(&[_]u8{ch});
+                } else {
+                    s.fg(term.Color.dim);
+                    s.raw(".");
+                }
+            }
+            s.reset();
+            if (inner_w == 0) break;
+        }
+    }
+
+    fn drawStatus(self: *App, l: Layout) void {
+        _ = l;
+        const s = &self.screen;
+        const row = self.size.rows - 2;
+        s.moveTo(row, 0);
+        var i: u16 = 0;
+        while (i < self.size.cols) : (i += 1) s.raw(" ");
+
+        if (self.cmd_active) {
+            s.moveTo(row, 0);
+            s.fg(term.Color.bright_yellow);
+            s.raw(":");
+            s.fg(term.Color.bright_white);
+            s.raw(self.cmd[0..self.cmd_len]);
+            s.reset();
+            return;
+        }
+
+        s.moveTo(row, 0);
+        s.fg(term.Color.yellow);
+        s.raw(" ");
+        s.raw(self.status[0..self.status_len]);
+        s.reset();
+    }
+
+    fn drawHelp(self: *App, l: Layout) void {
+        _ = l;
+        const s = &self.screen;
+        const row = self.size.rows - 1;
+        s.moveTo(row, 0);
+        var i: u16 = 0;
+        while (i < self.size.cols) : (i += 1) s.raw(" ");
+        s.moveTo(row, 1);
+        s.fg(term.Color.dim);
+        const help = "s step  c continue  b break  g goto  x hex  Tab focus  PgUp/PgDn scroll  q quit";
+        const shown = @min(help.len, self.size.cols - 2);
+        s.raw(help[0..shown]);
+        s.reset();
+    }
+};
+

@@ -163,7 +163,10 @@ pub const Debugger = struct {
         var status: u32 = 0;
         const wr = linux.waitpid(self.pid, @ptrCast(&status), 0);
         if (linux.errno(wr) != .SUCCESS) return Error.WaitFailed;
+        try self.applyStatus(status);
+    }
 
+    fn applyStatus(self: *Debugger, status: u32) !void {
         if (linux.W.IFEXITED(status)) {
             self.state = .exited;
             self.exit_code = linux.W.EXITSTATUS(status);
@@ -179,6 +182,31 @@ pub const Debugger = struct {
             self.stop_signal = @intCast(@intFromEnum(linux.W.STOPSIG(status)));
             try self.refreshRegs();
         }
+    }
+
+    pub fn stopReason(self: *Debugger) !StopReason {
+        return self.handleStop();
+    }
+
+    pub fn resumeAsync(self: *Debugger, sig: u8) !void {
+        if (self.pending_hit) |addr| {
+            try self.insertBreakpoint(addr);
+            self.pending_hit = null;
+        }
+        try self.resumeWithSignal(sig);
+    }
+
+    pub fn pollStop(self: *Debugger) !enum { running, done } {
+        var status: u32 = 0;
+        const wr = linux.waitpid(self.pid, @ptrCast(&status), linux.W.NOHANG);
+        if (linux.errno(wr) != .SUCCESS) return Error.WaitFailed;
+        if (wr == 0) return .running;
+        try self.applyStatus(status);
+        return .done;
+    }
+
+    pub fn interrupt(self: *Debugger) void {
+        if (self.pid > 0) _ = linux.kill(self.pid, .STOP);
     }
 
     fn handleStop(self: *Debugger) !StopReason {

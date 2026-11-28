@@ -143,6 +143,9 @@ pub const Terminal = struct {
     original: posix.termios,
     size: Size,
     active: bool = false,
+    in_buf: [64]u8 = @splat(0),
+    in_len: usize = 0,
+    in_pos: usize = 0,
 
     pub fn init() !Terminal {
         const tty = posix.STDIN_FILENO;
@@ -198,48 +201,86 @@ pub const Terminal = struct {
     }
 
     pub fn readKey(self: *Terminal) Key {
-        _ = self;
-        var buf: [16]u8 = undefined;
-        const n = linux.read(posix.STDIN_FILENO, &buf, buf.len);
-        if (linux.errno(n) != .SUCCESS or n == 0) return .unknown;
-        const len: usize = n;
-        return parseKey(buf[0..len]);
+        if (self.in_pos >= self.in_len) {
+            const n = linux.read(posix.STDIN_FILENO, &self.in_buf, self.in_buf.len);
+            if (linux.errno(n) != .SUCCESS or n == 0) return .unknown;
+            self.in_len = n;
+            self.in_pos = 0;
+        }
+        const decoded = decodeKey(self.in_buf[self.in_pos..self.in_len]);
+        self.in_pos += decoded.used;
+        return decoded.key;
+    }
+
+    pub fn readKeyTimeout(self: *Terminal, timeout_ms: i32) ?Key {
+        if (self.in_pos < self.in_len) return self.readKey();
+        var fds = [_]linux.pollfd{.{ .fd = posix.STDIN_FILENO, .events = linux.POLL.IN }};
+        const rc = linux.poll(&fds, 1, timeout_ms);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return null;
+        if ((fds[0].revents & linux.POLL.IN) == 0) return null;
+        return self.readKey();
     }
 };
 
 pub fn parseKey(buf: []const u8) Key {
-    if (buf.len == 0) return .unknown;
+    return decodeKey(buf).key;
+}
+
+pub const Decoded = struct { key: Key, used: usize };
+
+pub fn decodeKey(buf: []const u8) Decoded {
+    if (buf.len == 0) return .{ .key = .unknown, .used = 1 };
     const b = buf[0];
     switch (b) {
-        '\r', '\n' => return .enter,
-        '\t' => return .tab,
-        0x7F => return .backspace,
-        0x1B => {
-            if (buf.len == 1) return .escape;
-            if (buf[1] != '[' and buf[1] != 'O') return .escape;
-            if (buf.len < 3) return .escape;
-            const c = buf[2];
-            return switch (c) {
-                'A' => .up,
-                'B' => .down,
-                'C' => .right,
-                'D' => .left,
-                'H' => .home,
-                'F' => .end,
-                'Z' => .backtab,
-                '2' => .insert,
-                '3' => .delete,
-                '5' => .page_up,
-                '6' => .page_down,
-                '1', '7' => .home,
-                '4', '8' => .end,
-                else => .unknown,
-            };
-        },
-        0...8, 11...12, 14...26, 28...31 => return .{ .ctrl = b },
-        else => return .{ .char = b },
+        '\r', '\n' => return .{ .key = .enter, .used = 1 },
+        '\t' => return .{ .key = .tab, .used = 1 },
+        0x7F => return .{ .key = .backspace, .used = 1 },
+        0x1B => return decodeEscape(buf),
+        0...8, 11...12, 14...26, 28...31 => return .{ .key = .{ .ctrl = b }, .used = 1 },
+        else => return .{ .key = .{ .char = b }, .used = 1 },
     }
 }
+
+fn decodeEscape(buf: []const u8) Decoded {
+    if (buf.len == 1) return .{ .key = .escape, .used = 1 };
+    if (buf[1] != '[' and buf[1] != 'O') return .{ .key = .escape, .used = 1 };
+
+    var j: usize = 2;
+    var param: usize = 0;
+    var saw_digit = false;
+    while (j < buf.len) : (j += 1) {
+        const c = buf[j];
+        if (c >= '0' and c <= '9') {
+            param = param * 10 + (c - '0');
+            saw_digit = true;
+            continue;
+        }
+        if (c == ';') continue;
+        const used = j + 1;
+        const key: Key = switch (c) {
+            'A' => .up,
+            'B' => .down,
+            'C' => .right,
+            'D' => .left,
+            'H' => .home,
+            'F' => .end,
+            'Z' => .backtab,
+            '~' => if (!saw_digit) .unknown else switch (param) {
+                1, 7 => .home,
+                2 => .insert,
+                3 => .delete,
+                4, 8 => .end,
+                5 => .page_up,
+                6 => .page_down,
+                else => .unknown,
+            },
+            else => .unknown,
+        };
+        return .{ .key = key, .used = used };
+    }
+    return .{ .key = .escape, .used = 1 };
+}
+
 
 fn writeAll(s: []const u8) void {
     var off: usize = 0;
@@ -253,7 +294,7 @@ fn writeAll(s: []const u8) void {
 
 pub fn getSize() Size {
     var ws: posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
-    const req = linux.IOCTL.IOR('t', 104, posix.winsize);
+    const req: u32 = 0x5413;
     const rc = linux.ioctl(posix.STDOUT_FILENO, req, @intFromPtr(&ws));
     if (linux.errno(rc) != .SUCCESS or ws.col == 0 or ws.row == 0) {
         return .{};
@@ -266,4 +307,6 @@ test "parse arrows" {
     try std.testing.expect(std.meta.eql(parseKey("\x1b[3~"), Key.delete));
     try std.testing.expect(std.meta.eql(parseKey("q"), Key{ .char = 'q' }));
     try std.testing.expect(std.meta.eql(parseKey("\x03"), Key{ .ctrl = 3 }));
+    try std.testing.expectEqual(@as(usize, 4), decodeKey("\x1b[3~").used);
+    try std.testing.expectEqual(@as(usize, 1), decodeKey("g main").used);
 }
