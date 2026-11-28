@@ -167,6 +167,8 @@ pub const App = struct {
                 'q' => self.running = false,
                 's' => try self.doStep(),
                 'c' => try self.doContinue(),
+                'n' => try self.doNext(),
+                'f' => try self.doFinish(),
                 'b' => try self.toggleBreakpointAt(self.cursor),
                 'g' => self.startCommand("g "),
                 ':' => self.startCommand(""),
@@ -178,7 +180,7 @@ pub const App = struct {
                 'K' => self.pageUp(),
                 'h' => self.setFocus(.disasm),
                 'l' => self.setFocus(.hex),
-                '?' => self.setStatus("s step  c continue  b break  g goto  : cmd  Tab focus  q quit"),
+                '?' => self.setStatus("s step  n next  f finish  c continue  b break  g goto  : cmd  Tab focus  q quit"),
                 else => {},
             },
             .ctrl => |c| switch (c) {
@@ -319,6 +321,52 @@ pub const App = struct {
         self.afterStop(reason);
     }
 
+    fn doNext(self: *App) !void {
+        if (self.dbg.state != .stopped) {
+            self.setStatus("process is not running");
+            return;
+        }
+        var bytes: [16]u8 = undefined;
+        const n = self.dbg.readMemory(self.dbg.regs.rip, &bytes) catch {
+            try self.doStep();
+            return;
+        };
+        const insn = disasm.decode(bytes[0..n], self.dbg.regs.rip) catch {
+            try self.doStep();
+            return;
+        };
+        if (insn.is_call) {
+            try self.runToAddress(self.dbg.regs.rip + insn.length);
+        } else {
+            try self.doStep();
+        }
+    }
+
+    fn doFinish(self: *App) !void {
+        if (self.dbg.state != .stopped) {
+            self.setStatus("process is not running");
+            return;
+        }
+        var raw: [8]u8 = undefined;
+        const n = self.dbg.readMemory(self.dbg.regs.rsp, &raw) catch 0;
+        if (n != 8) {
+            self.setStatus("cannot read return address");
+            return;
+        }
+        const ret = std.mem.readInt(u64, raw[0..8], .little);
+        try self.runToAddress(ret);
+    }
+
+    fn runToAddress(self: *App, addr: u64) !void {
+        var added = false;
+        if (self.dbg.findBreakpoint(addr) == null) {
+            _ = try self.dbg.toggleBreakpoint(self.allocator, addr);
+            added = true;
+        }
+        try self.doContinue();
+        if (added) self.dbg.removeBreakpoint(addr) catch {};
+    }
+
     fn doContinue(self: *App) !void {
         if (self.dbg.state != .stopped) {
             self.setStatus("process is not running");
@@ -452,13 +500,21 @@ pub const App = struct {
             self.doContinue() catch |err| self.setStatusFmt("continue failed: {s}", .{@errorName(err)});
             return;
         }
+        if (std.mem.eql(u8, name, "n") or std.mem.eql(u8, name, "next")) {
+            self.doNext() catch |err| self.setStatusFmt("next failed: {s}", .{@errorName(err)});
+            return;
+        }
+        if (std.mem.eql(u8, name, "f") or std.mem.eql(u8, name, "finish")) {
+            self.doFinish() catch |err| self.setStatusFmt("finish failed: {s}", .{@errorName(err)});
+            return;
+        }
         if (std.mem.eql(u8, name, "r") or std.mem.eql(u8, name, "reset")) {
             self.resetView();
             self.setStatusFmt("view reset to 0x{x}", .{self.cursor});
             return;
         }
         if (std.mem.eql(u8, name, "help") or std.mem.eql(u8, name, "?")) {
-            self.setStatus("commands: g addr | b addr | x addr | s | c | reset | quit");
+            self.setStatus("commands: g addr | b addr | x addr | s | n | f | c | reset | quit");
             return;
         }
         if (std.mem.eql(u8, name, "g") or std.mem.eql(u8, name, "goto") or std.mem.eql(u8, name, "seek")) {
@@ -946,7 +1002,7 @@ pub const App = struct {
         while (i < self.size.cols) : (i += 1) s.raw(" ");
         s.moveTo(row, 1);
         s.fg(term.Color.dim);
-        const help = "s step  c continue  b break  g goto  x hex  Tab focus  PgUp/PgDn scroll  q quit";
+        const help = "s step  n next  f finish  c continue  b break  g goto  x hex  Tab focus  q quit";
         const shown = @min(help.len, self.size.cols - 2);
         s.raw(help[0..shown]);
         s.reset();

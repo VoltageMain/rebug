@@ -189,11 +189,18 @@ pub const Debugger = struct {
     }
 
     pub fn resumeAsync(self: *Debugger, sig: u8) !void {
-        if (self.pending_hit) |addr| {
-            try self.insertBreakpoint(addr);
-            self.pending_hit = null;
-        }
+        try self.skipPendingBreakpoint();
+        if (self.state != .stopped) return;
         try self.resumeWithSignal(sig);
+    }
+
+    fn skipPendingBreakpoint(self: *Debugger) !void {
+        if (self.pending_hit == null) return;
+        self.stepping = true;
+        const rc = linux.ptrace(linux.PTRACE.SINGLESTEP, self.pid, 0, 0, 0);
+        if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
+        try self.wait();
+        _ = try self.handleStop();
     }
 
     pub fn pollStop(self: *Debugger) !enum { running, done } {
@@ -265,9 +272,13 @@ pub const Debugger = struct {
     pub fn cont(self: *Debugger) !StopReason {
         if (self.state != .stopped) return .none;
 
-        if (self.pending_hit) |addr| {
-            try self.insertBreakpoint(addr);
-            self.pending_hit = null;
+        try self.skipPendingBreakpoint();
+        if (self.state != .stopped) {
+            return switch (self.state) {
+                .exited => .{ .exited = self.exit_code },
+                .signalled => .{ .signalled = self.term_signal },
+                .stopped => .none,
+            };
         }
 
         try self.resumeWithSignal(0);
@@ -277,9 +288,13 @@ pub const Debugger = struct {
 
     pub fn resumeSignal(self: *Debugger, sig: u8) !StopReason {
         if (self.state != .stopped) return .none;
-        if (self.pending_hit) |addr| {
-            try self.insertBreakpoint(addr);
-            self.pending_hit = null;
+        try self.skipPendingBreakpoint();
+        if (self.state != .stopped) {
+            return switch (self.state) {
+                .exited => .{ .exited = self.exit_code },
+                .signalled => .{ .signalled = self.term_signal },
+                .stopped => .none,
+            };
         }
         try self.resumeWithSignal(sig);
         try self.wait();
