@@ -610,8 +610,8 @@ fn decodeOpcode(d: *Decoder, op: u8) Truncated!void {
             try setOp(d, "ret");
             d.instr.is_ret = true;
         },
-        0xC4 => return decodeVex(d),
-        0xC5 => return decodeVex(d),
+        0xC4 => return decodeVex(d, 3),
+        0xC5 => return decodeVex(d, 2),
         0xC6 => {
             const m = try d.modrm();
             const v = try d.byte();
@@ -829,10 +829,14 @@ fn decodeTwoByte(d: *Decoder) Truncated!void {
             try addOperand(d, operandRm(m, .b8, d.has_rex));
         },
         0x19...0x1F => {
-            if (op == 0x1F) {
+            if (op == 0x1E or op == 0x1F) {
                 const m = try d.modrm();
-                try setOp(d, "nop");
-                try addOperand(d, operandRm(m, d.opSize(), d.has_rex));
+                if (op == 0x1E and p.rep == 0xF3 and m.mod == 3 and m.reg == 7) {
+                    try setOp(d, if (m.rm == 2) "endbr64" else if (m.rm == 3) "endbr32" else "nop");
+                } else {
+                    try setOp(d, "nop");
+                    try addOperand(d, operandRm(m, d.opSize(), d.has_rex));
+                }
             } else {
                 try setOp(d, "nop");
             }
@@ -970,6 +974,7 @@ fn decodeTwoByte(d: *Decoder) Truncated!void {
             try operandsRmReg(d, m, if (op == 0xC0) .b8 else d.opSize(), if (op == 0xC0) .b8 else d.opSize());
         },
         0xC2 => return decodeSseCmp(d, p),
+        0xC4, 0xC5, 0xC6 => return decodeSseShuffleImm(d, op, p),
         0xC3 => {
             const m = try d.modrm();
             try setOp(d, "movnti");
@@ -1216,27 +1221,65 @@ fn decodeSseMmx(d: *Decoder, op: u8, p: PrefixState) Truncated!void {
 
 fn decodeSseShuffle(d: *Decoder, op: u8, p: PrefixState) Truncated!void {
     const m = try d.modrm();
-    const names = [_][]const u8{ "pshufw", "psrlw", "psrld", "psrlq", "pcmpeqb", "pcmpeqw", "pcmpeqd", "emms" };
-    const name = names[op - 0x70];
+
+    if (op == 0x77) {
+        try setOp(d, "emms");
+        restorePrefix(d, p);
+        return;
+    }
+
+    if (op >= 0x71 and op <= 0x73) {
+        try setOp(d, shiftGroupName(op, m.reg));
+        try addOperand(d, operandRm(m, .xmm, d.has_rex));
+        try addComma(d);
+        const v = try d.byte();
+        try addOperand(d, .{ .imm = .{ .value = v, .signed = false, .width = 8 } });
+        restorePrefix(d, p);
+        return;
+    }
+
+    const name: []const u8 = switch (op) {
+        0x70 => if (p.opsize) "pshufd" else if (p.rep == 0xF3) "pshufhw" else if (p.rep == 0xF2) "pshuflw" else "pshufw",
+        0x74 => "pcmpeqb",
+        0x75 => "pcmpeqw",
+        0x76 => "pcmpeqd",
+        else => "sse",
+    };
     try setOp(d, name);
-    if (op <= 0x73 and m.reg != 6) {
-        try addOperand(d, operandRm(m, .xmm, d.has_rex));
+    try addOperand(d, .{ .reg = .{ .code = m.reg_ext, .size = .xmm, .high8 = false } });
+    try addComma(d);
+    try addOperand(d, operandRm(m, .xmm, d.has_rex));
+    if (op == 0x70) {
         try addComma(d);
         const v = try d.byte();
         try addOperand(d, .{ .imm = .{ .value = v, .signed = false, .width = 8 } });
-    } else if (op == 0x70) {
-        try addOperand(d, .{ .reg = .{ .code = m.reg_ext, .size = .xmm, .high8 = false } });
-        try addComma(d);
-        try addOperand(d, operandRm(m, .xmm, d.has_rex));
-        try addComma(d);
-        const v = try d.byte();
-        try addOperand(d, .{ .imm = .{ .value = v, .signed = false, .width = 8 } });
-    } else {
-        try addOperand(d, .{ .reg = .{ .code = m.reg_ext, .size = .xmm, .high8 = false } });
-        try addComma(d);
-        try addOperand(d, operandRm(m, .xmm, d.has_rex));
     }
     restorePrefix(d, p);
+}
+
+fn shiftGroupName(op: u8, reg: u8) []const u8 {
+    return switch (op) {
+        0x71 => switch (reg & 7) {
+            2 => "psrlw",
+            4 => "psraw",
+            6 => "psllw",
+            else => "psrlw",
+        },
+        0x72 => switch (reg & 7) {
+            2 => "psrld",
+            4 => "psrad",
+            6 => "pslld",
+            else => "psrld",
+        },
+        0x73 => switch (reg & 7) {
+            2 => "psrlq",
+            3 => "psrldq",
+            6 => "psllq",
+            7 => "pslldq",
+            else => "psrlq",
+        },
+        else => "psrl",
+    };
 }
 
 fn decodeSseCmp(d: *Decoder, p: PrefixState) Truncated!void {
@@ -1246,6 +1289,34 @@ fn decodeSseCmp(d: *Decoder, p: PrefixState) Truncated!void {
     try addOperand(d, .{ .reg = .{ .code = m.reg_ext, .size = .xmm, .high8 = false } });
     try addComma(d);
     try addOperand(d, operandRm(m, .xmm, d.has_rex));
+    try addComma(d);
+    try addOperand(d, .{ .imm = .{ .value = v, .signed = false, .width = 8 } });
+    restorePrefix(d, p);
+}
+
+
+fn decodeSseShuffleImm(d: *Decoder, op: u8, p: PrefixState) Truncated!void {
+    const m = try d.modrm();
+    const v = try d.byte();
+    const name: []const u8 = switch (op) {
+        0xC4 => "pinsrw",
+        0xC5 => "pextrw",
+        0xC6 => if (p.opsize) "shufpd" else "shufps",
+        else => "sse",
+    };
+    try setOp(d, name);
+    if (op == 0xC5) {
+        try addOperand(d, .{ .reg = .{ .code = m.reg_ext, .size = .b32, .high8 = false } });
+        try addComma(d);
+        try addOperand(d, .{ .reg = .{ .code = m.rm_ext, .size = .xmm, .high8 = false } });
+        try addComma(d);
+        try addOperand(d, .{ .imm = .{ .value = v, .signed = false, .width = 8 } });
+        restorePrefix(d, p);
+        return;
+    }
+    try addOperand(d, .{ .reg = .{ .code = m.reg_ext, .size = .xmm, .high8 = false } });
+    try addComma(d);
+    try addOperand(d, operandRm(m, if (op == 0xC4) .b16 else .xmm, d.has_rex));
     try addComma(d);
     try addOperand(d, .{ .imm = .{ .value = v, .signed = false, .width = 8 } });
     restorePrefix(d, p);
@@ -1304,31 +1375,30 @@ fn decodeX87(d: *Decoder, op: u8) Truncated!void {
     }
 }
 
-fn decodeVex(d: *Decoder) Truncated!void {
-    const op0 = try d.byte();
+fn decodeVex(d: *Decoder, kind: u2) Truncated!void {
     var map: u8 = 1;
     var pp: u8 = 0;
     var w = false;
+    var l = false;
+    var vvvv: u8 = 0;
 
-    if (op0 == 0xC5) {
+    if (kind == 2) {
         const b1 = try d.byte();
         pp = b1 & 3;
-        _ = (b1 >> 2) & 1;
-        _ = (b1 >> 3) & 1;
+        l = (b1 & 4) != 0;
+        vvvv = (~(b1 >> 3)) & 0xF;
     } else {
         const b1 = try d.byte();
         const b2 = try d.byte();
         map = b1 & 0x1F;
         w = (b2 & 0x80) != 0;
         pp = b2 & 3;
-        _ = (b2 >> 3) & 1;
+        l = (b2 & 4) != 0;
+        vvvv = (~(b2 >> 3)) & 0xF;
     }
 
     const op = try d.byte();
-    var has_modrm = true;
-    if (map == 1) {
-        has_modrm = sseNeedsModrm(op);
-    }
+    const has_modrm = if (map == 1) sseNeedsModrm(op) else true;
 
     var m: ?ModRM = null;
     if (has_modrm) m = try d.modrm();
@@ -1338,28 +1408,313 @@ fn decodeVex(d: *Decoder) Truncated!void {
     if (imm8) imm = try d.byte();
 
     var tx: Text = .{ .buf = &d.instr.text };
-    if (map == 3) {
-        tx.print("v3.{x}", .{op});
-    } else {
-        tx.print("v{x}.{x}", .{ map, op });
-    }
+    tx.add("v");
+    tx.add(vexName(map, op, pp, w));
+
     if (m) |mi| {
+        const vec: Size = if (l) .ymm else .xmm;
         tx.add(" ");
-        var ops: Text = .{ .buf = &d.instr.text };
-        ops.len = tx.len;
-        _ = &ops;
-        try appendVmOperand(&tx, mi, w, pp);
-        if (imm8) {
-            tx.print(", 0x{x}", .{imm});
+        if (map == 1 and (op == 0x6E or op == 0x7E)) {
+            try appendReg(&tx, mi.reg_ext, if (op == 0x6E) vec else .b32, false);
+            tx.add(", ");
+            if (mi.mod == 3) {
+                try appendReg(&tx, mi.rm_ext, if (w) .b64 else .b32, false);
+            } else {
+                try appendMem(&tx, mi.mem.?, false);
+            }
+        } else if (isVexTwoOperand(map, op)) {
+            try appendReg(&tx, mi.reg_ext, vec, false);
+            tx.add(", ");
+            try appendVexRm(&tx, mi, vexSourceSize(map, op, vec));
+        } else {
+            try appendReg(&tx, mi.reg_ext, vec, false);
+            tx.add(", ");
+            try appendReg(&tx, vvvv, vec, false);
+            tx.add(", ");
+            try appendVexRm(&tx, mi, vexSourceSize(map, op, vec));
         }
+        if (imm8) tx.print(", 0x{x}", .{imm});
     } else if (imm8) {
         tx.print(" 0x{x}", .{imm});
     }
+
+    d.instr.text_len = @intCast(tx.len);
 
     if (map == 1 and (op >= 0x80 and op <= 0x8F)) {
         d.instr.is_branch = true;
         d.instr.is_jump = true;
     }
+}
+
+fn isVexTwoOperand(map: u8, op: u8) bool {
+    if (map == 1) {
+        return switch (op) {
+            0x10...0x17, 0x28...0x2F, 0x50...0x53, 0x5A, 0x5B, 0x6E, 0x6F, 0x70...0x73, 0x7E, 0x7F, 0xE6, 0xE7 => true,
+            else => false,
+        };
+    }
+    if (map == 2) {
+        return switch (op) {
+            0x18, 0x19, 0x1A, 0x2A, 0x58, 0x59, 0x5A, 0x78, 0x79 => true,
+            else => false,
+        };
+    }
+    return false;
+}
+
+fn vexSourceSize(map: u8, op: u8, vec: Size) Size {
+    if (map == 1 and (op == 0x6E or op == 0x7E)) return vec;
+    if (map == 2) {
+        return switch (op) {
+            0x18, 0x19, 0x1A, 0x58, 0x59, 0x5A, 0x78, 0x79 => .xmm,
+            else => vec,
+        };
+    }
+    return vec;
+}
+
+fn appendVexRm(tx: *Text, m: ModRM, size: Size) Truncated!void {
+    if (m.mod == 3) {
+        try appendReg(tx, m.rm_ext, size, false);
+    } else {
+        try appendMem(tx, m.mem.?, false);
+    }
+}
+
+fn vexName(map: u8, op: u8, pp: u8, w: bool) []const u8 {
+    if (map == 1) return map1Name(op, pp, w);
+    if (map == 2) return switch (op) {
+        0x00 => "pshufb",
+        0x01 => "phaddw",
+        0x02 => "phaddd",
+        0x03 => "phaddsw",
+        0x04 => "pmaddubsw",
+        0x05 => "phsubw",
+        0x06 => "phsubd",
+        0x07 => "phsubsw",
+        0x08 => "psignb",
+        0x09 => "psignw",
+        0x0A => "psignd",
+        0x0B => "pmulhrsw",
+        0x0C => "permilps",
+        0x0D => "permilpd",
+        0x0E => "testps",
+        0x0F => "testpd",
+        0x13 => "cvtph2ps",
+        0x16 => "permps",
+        0x17 => "ptest",
+        0x18 => "broadcastss",
+        0x19 => "broadcastsd",
+        0x1A => "broadcastf128",
+        0x1C => "pabsb",
+        0x1D => "pabsw",
+        0x1E => "pabsd",
+        0x20 => "pmovsxbw",
+        0x21 => "pmovsxbd",
+        0x22 => "pmovsxbq",
+        0x23 => "pmovsxwd",
+        0x24 => "pmovsxwq",
+        0x25 => "pmovsxdq",
+        0x28 => "pmuldq",
+        0x29 => "pcmpeqq",
+        0x2A => "movntdqa",
+        0x2B => "packusdw",
+        0x30 => "pmovzxbw",
+        0x31 => "pmovzxbd",
+        0x32 => "pmovzxbq",
+        0x33 => "pmovzxwd",
+        0x34 => "pmovzxwq",
+        0x35 => "pmovzxdq",
+        0x36 => "permd",
+        0x37 => "pcmpgtq",
+        0x38 => "pminsb",
+        0x39 => "pminsd",
+        0x3A => "pminuw",
+        0x3B => "pminud",
+        0x3C => "pmaxsb",
+        0x3D => "pmaxsd",
+        0x3E => "pmaxuw",
+        0x3F => "pmaxud",
+        0x40 => "pmulld",
+        0x41 => "phminposuw",
+        0x45 => "psrlvd",
+        0x46 => "psrlvq",
+        0x47 => "psllvd",
+        0x48 => "psllvq",
+        0x58 => "pbroadcastd",
+        0x59 => "pbroadcastq",
+        0x5A => "broadcasti128",
+        0x78 => "pbroadcastb",
+        0x79 => "pbroadcastw",
+        0x8C => "pmaskmovd",
+        0x8E => "pmaskmovq",
+        0xDB => "aesimc",
+        0xDC => "aesenc",
+        0xDD => "aesenclast",
+        0xDE => "aesdec",
+        0xDF => "aesdeclast",
+        else => "op",
+    };
+    if (map == 3) return switch (op) {
+        0x00 => "permq",
+        0x01 => "permpd",
+        0x02 => "pblendd",
+        0x04 => "permilps",
+        0x05 => "permilpd",
+        0x06 => "perm2f128",
+        0x08 => "roundps",
+        0x09 => "roundpd",
+        0x0A => "roundss",
+        0x0B => "roundsd",
+        0x0C => "blendps",
+        0x0D => "blendpd",
+        0x0E => "pblendw",
+        0x0F => "palignr",
+        0x14 => "pextrb",
+        0x15 => "pextrw",
+        0x16 => "pextrd",
+        0x17 => "pextrq",
+        0x18 => "insertf128",
+        0x19 => "extractf128",
+        0x1D => "cvtps2ph",
+        0x20 => "pinsrb",
+        0x21 => "insertps",
+        0x22 => "pinsrd",
+        0x23 => "pinsrq",
+        0x38 => "inserti128",
+        0x39 => "extracti128",
+        0x40 => "dpps",
+        0x41 => "dppd",
+        0x42 => "mpsadbw",
+        0x44 => "pclmulqdq",
+        0x46 => "perm2i128",
+        0x4A => "blendvps",
+        0x4B => "blendvpd",
+        0x4C => "pblendvb",
+        0x60 => "pcmpestrm",
+        0x61 => "pcmpestri",
+        0x62 => "pcmpistrm",
+        0x63 => "pcmpistri",
+        else => "op",
+    };
+    return "op";
+}
+
+fn map1Name(op: u8, pp: u8, w: bool) []const u8 {
+    return switch (op) {
+        0x10 => if (pp == 2) "movss" else if (pp == 3) "movsd" else if (pp == 1) "movupd" else "movups",
+        0x11 => if (pp == 2) "movss" else if (pp == 3) "movsd" else if (pp == 1) "movupd" else "movups",
+        0x12 => if (pp == 2) "movsldup" else if (pp == 3) "movddup" else if (pp == 1) "movlpd" else "movlps",
+        0x13 => if (pp == 1) "movlpd" else "movlps",
+        0x14 => if (pp == 1) "unpcklpd" else "unpcklps",
+        0x15 => if (pp == 1) "unpckhpd" else "unpckhps",
+        0x16 => if (pp == 2) "movshdup" else if (pp == 1) "movhpd" else "movhps",
+        0x17 => if (pp == 1) "movhpd" else "movhps",
+        0x28 => if (pp == 1) "movapd" else "movaps",
+        0x29 => if (pp == 1) "movapd" else "movaps",
+        0x2A => if (pp == 2) "cvtsi2ss" else if (pp == 3) "cvtsi2sd" else if (pp == 1) "cvtpi2pd" else "cvtpi2ps",
+        0x2B => if (pp == 1) "movntpd" else "movntps",
+        0x2C => if (pp == 2) "cvttss2si" else if (pp == 3) "cvttsd2si" else if (pp == 1) "cvttpd2pi" else "cvttps2pi",
+        0x2D => if (pp == 2) "cvtss2si" else if (pp == 3) "cvtsd2si" else if (pp == 1) "cvtpd2pi" else "cvtps2pi",
+        0x2E => if (pp == 1) "ucomisd" else "ucomiss",
+        0x2F => if (pp == 1) "comisd" else "comiss",
+        0x50 => if (pp == 1) "movmskpd" else "movmskps",
+        0x51 => if (pp == 2) "sqrtss" else if (pp == 3) "sqrtsd" else if (pp == 1) "sqrtpd" else "sqrtps",
+        0x52 => if (pp == 2) "rsqrtss" else "rsqrtps",
+        0x53 => if (pp == 2) "rcpss" else "rcpps",
+        0x54 => if (pp == 1) "andpd" else "andps",
+        0x55 => if (pp == 1) "andnpd" else "andnps",
+        0x56 => if (pp == 1) "orpd" else "orps",
+        0x57 => if (pp == 1) "xorpd" else "xorps",
+        0x58 => if (pp == 2) "addss" else if (pp == 3) "addsd" else if (pp == 1) "addpd" else "addps",
+        0x59 => if (pp == 2) "mulss" else if (pp == 3) "mulsd" else if (pp == 1) "mulpd" else "mulps",
+        0x5A => if (pp == 2) "cvtss2sd" else if (pp == 3) "cvtsd2ss" else if (pp == 1) "cvtpd2ps" else "cvtps2pd",
+        0x5B => if (pp == 2) "cvttps2dq" else if (pp == 1) "cvtps2dq" else "cvtdq2ps",
+        0x5C => if (pp == 2) "subss" else if (pp == 3) "subsd" else if (pp == 1) "subpd" else "subps",
+        0x5D => if (pp == 2) "minss" else if (pp == 3) "minsd" else if (pp == 1) "minpd" else "minps",
+        0x5E => if (pp == 2) "divss" else if (pp == 3) "divsd" else if (pp == 1) "divpd" else "divps",
+        0x5F => if (pp == 2) "maxss" else if (pp == 3) "maxsd" else if (pp == 1) "maxpd" else "maxps",
+        0x60 => "punpcklbw",
+        0x61 => "punpcklwd",
+        0x62 => "punpckldq",
+        0x63 => "packsswb",
+        0x64 => "pcmpgtb",
+        0x65 => "pcmpgtw",
+        0x66 => "pcmpgtd",
+        0x67 => "packuswb",
+        0x68 => "punpckhbw",
+        0x69 => "punpckhwd",
+        0x6A => "punpckhdq",
+        0x6B => "packssdw",
+        0x6C => if (pp == 1) "punpcklqdq" else "punpckldq",
+        0x6D => if (pp == 1) "punpckhqdq" else "punpckhdq",
+        0x6E => if (w) "movq" else "movd",
+        0x6F => if (pp == 1) "movdqa" else if (pp == 2) "movdqu" else "movq",
+        0x70 => if (pp == 1) "pshufd" else if (pp == 2) "pshufhw" else if (pp == 3) "pshuflw" else "pshufw",
+        0x71 => if (pp == 1) "psrlw" else if (pp == 2) "psraw" else if (pp == 3) "psllw" else "psrlw",
+        0x72 => if (pp == 1) "psrld" else if (pp == 2) "psrad" else if (pp == 3) "pslld" else "psrld",
+        0x73 => if (pp == 1) "psrlq" else if (pp == 2) "psrldq" else if (pp == 3) "psllq" else "psrlq",
+        0x74 => "pcmpeqb",
+        0x75 => "pcmpeqw",
+        0x76 => "pcmpeqd",
+        0x77 => "emms",
+        0x7C => if (pp == 1) "haddpd" else "haddps",
+        0x7D => if (pp == 1) "hsubpd" else "hsubps",
+        0x7E => if (pp == 2) "movq" else if (w) "movq" else "movd",
+        0x7F => if (pp == 1) "movdqa" else if (pp == 2) "movdqu" else "movq",
+        0xC2 => if (pp == 2) "cmpss" else if (pp == 3) "cmpsd" else if (pp == 1) "cmppd" else "cmpps",
+        0xC4 => "pinsrw",
+        0xC5 => "pextrw",
+        0xC6 => if (pp == 1) "shufpd" else "shufps",
+        0xD0 => if (pp == 1) "addsubpd" else "addsubps",
+        0xD1 => "psrlw",
+        0xD2 => "psrld",
+        0xD3 => "psrlq",
+        0xD4 => "paddq",
+        0xD5 => "pmullw",
+        0xD6 => if (pp == 1) "movq" else "movq2dq",
+        0xD7 => "pmovmskb",
+        0xD8 => "psubusb",
+        0xD9 => "psubusw",
+        0xDA => "pminub",
+        0xDB => "pand",
+        0xDC => "paddusb",
+        0xDD => "paddusw",
+        0xDE => "pmaxub",
+        0xDF => "pandn",
+        0xE0 => "pavgb",
+        0xE1 => "psraw",
+        0xE2 => "psrad",
+        0xE3 => "pavgw",
+        0xE4 => "pmulhuw",
+        0xE5 => "pmulhw",
+        0xE6 => if (pp == 2) "cvtdq2pd" else if (pp == 1) "cvttpd2dq" else "cvtpd2dq",
+        0xE7 => "movntq",
+        0xE8 => "psubsb",
+        0xE9 => "psubsw",
+        0xEA => "pminsw",
+        0xEB => "por",
+        0xEC => "paddsb",
+        0xED => "paddsw",
+        0xEE => "pmaxsw",
+        0xEF => "pxor",
+        0xF0 => if (pp == 3) "lddqu" else if (pp == 2) "pshufhw" else "pshufb",
+        0xF1 => "psrlw",
+        0xF2 => "psrld",
+        0xF3 => "psrlq",
+        0xF4 => "pmuludq",
+        0xF5 => "pmaddwd",
+        0xF6 => "psadbw",
+        0xF7 => "maskmovq",
+        0xF8 => "psubb",
+        0xF9 => "psubw",
+        0xFA => "psubd",
+        0xFB => "psubq",
+        0xFC => "paddb",
+        0xFD => "paddw",
+        0xFE => "paddd",
+        else => "op",
+    };
 }
 
 fn sseNeedsModrm(op: u8) bool {
