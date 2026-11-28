@@ -296,14 +296,26 @@ pub const App = struct {
         return prev;
     }
 
+    fn inMainImage(self: *App, addr: u64) bool {
+        if (addr < self.base) return false;
+        const rel = addr - self.base;
+        for (self.elf.segments) |seg| {
+            if (seg.kind != elfmod.PT_LOAD) continue;
+            if (rel >= seg.vaddr and rel < seg.vaddr + seg.memsz) return true;
+        }
+        return false;
+    }
+
     fn symbolStart(self: *App, addr: u64) ?u64 {
-        const rel = addr -| self.base;
+        if (!self.inMainImage(addr)) return null;
+        const rel = addr - self.base;
         const sym = self.elf.lookupName(rel) orelse return null;
         return self.base + sym.value;
     }
 
     fn symbolLabel(self: *App, addr: u64, buf: []u8) []const u8 {
-        const rel = addr -| self.base;
+        if (!self.inMainImage(addr)) return "";
+        const rel = addr - self.base;
         const sym = self.elf.lookupName(rel) orelse return "";
         const off = rel - sym.value;
         if (off == 0) {
@@ -347,8 +359,21 @@ pub const App = struct {
             self.setStatus("process is not running");
             return;
         }
+        var stack_addr = self.dbg.regs.rsp;
+        if (self.symbolStart(self.dbg.regs.rip)) |start| {
+            if (self.dbg.regs.rip >= start + 4) {
+                var prologue: [4]u8 = undefined;
+                const pn = self.dbg.readMemory(start, &prologue) catch 0;
+                if (pn == 4 and (prologue[0] == 0x55 or prologue[0] == 0xCC) and
+                    prologue[1] == 0x48 and prologue[2] == 0x89 and prologue[3] == 0xE5)
+                {
+                    stack_addr = self.dbg.regs.rbp + 8;
+                }
+            }
+        }
+
         var raw: [8]u8 = undefined;
-        const n = self.dbg.readMemory(self.dbg.regs.rsp, &raw) catch 0;
+        const n = self.dbg.readMemory(stack_addr, &raw) catch 0;
         if (n != 8) {
             self.setStatus("cannot read return address");
             return;
@@ -514,7 +539,7 @@ pub const App = struct {
             return;
         }
         if (std.mem.eql(u8, name, "help") or std.mem.eql(u8, name, "?")) {
-            self.setStatus("commands: g addr | b addr | x addr | patch addr hex | s | n | f | c | reset | quit");
+            self.setStatus("commands: g addr | b addr | x addr | patch addr hex | reg r v | s | n | f | c | quit");
             return;
         }
         if (std.mem.eql(u8, name, "g") or std.mem.eql(u8, name, "goto") or std.mem.eql(u8, name, "seek")) {
@@ -541,6 +566,32 @@ pub const App = struct {
             self.toggleBreakpointAt(addr) catch |err| self.setStatusFmt("breakpoint failed: {s}", .{@errorName(err)});
             return;
         }
+        if (std.mem.eql(u8, name, "reg") or std.mem.eql(u8, name, "setreg")) {
+            const reg_name = it.next() orelse {
+                self.setStatus("usage: reg <register> <value>");
+                return;
+            };
+            const value_s = it.next() orelse {
+                self.setStatus("usage: reg <register> <value>");
+                return;
+            };
+            const ptr = self.registerPtr(reg_name) orelse {
+                self.setStatusFmt("unknown register: {s}", .{reg_name});
+                return;
+            };
+            const value = self.parseAddress(value_s) orelse {
+                self.setStatusFmt("invalid value: {s}", .{value_s});
+                return;
+            };
+            ptr.* = value;
+            self.dbg.writeRegs() catch |err| {
+                self.setStatusFmt("reg write failed: {s}", .{@errorName(err)});
+                return;
+            };
+            self.setStatusFmt("{s} = 0x{x}", .{ reg_name, value });
+            return;
+        }
+
         if (std.mem.eql(u8, name, "patch") or std.mem.eql(u8, name, "p")) {
             const addr_s = it.next() orelse {
                 self.setStatus("usage: patch <address> <hex bytes>");
@@ -608,25 +659,29 @@ pub const App = struct {
     }
 
     fn registerValue(self: *App, name: []const u8) ?u64 {
-        const r = self.dbg.regs;
-        if (std.mem.eql(u8, name, "rax")) return r.rax;
-        if (std.mem.eql(u8, name, "rbx")) return r.rbx;
-        if (std.mem.eql(u8, name, "rcx")) return r.rcx;
-        if (std.mem.eql(u8, name, "rdx")) return r.rdx;
-        if (std.mem.eql(u8, name, "rsi")) return r.rsi;
-        if (std.mem.eql(u8, name, "rdi")) return r.rdi;
-        if (std.mem.eql(u8, name, "rbp")) return r.rbp;
-        if (std.mem.eql(u8, name, "rsp")) return r.rsp;
-        if (std.mem.eql(u8, name, "rip")) return r.rip;
-        if (std.mem.eql(u8, name, "r8")) return r.r8;
-        if (std.mem.eql(u8, name, "r9")) return r.r9;
-        if (std.mem.eql(u8, name, "r10")) return r.r10;
-        if (std.mem.eql(u8, name, "r11")) return r.r11;
-        if (std.mem.eql(u8, name, "r12")) return r.r12;
-        if (std.mem.eql(u8, name, "r13")) return r.r13;
-        if (std.mem.eql(u8, name, "r14")) return r.r14;
-        if (std.mem.eql(u8, name, "r15")) return r.r15;
-        if (std.mem.eql(u8, name, "eflags") or std.mem.eql(u8, name, "rflags")) return r.eflags;
+        const ptr = self.registerPtr(name) orelse return null;
+        return ptr.*;
+    }
+
+    fn registerPtr(self: *App, name: []const u8) ?*u64 {
+        if (std.mem.eql(u8, name, "rax")) return &self.dbg.regs.rax;
+        if (std.mem.eql(u8, name, "rbx")) return &self.dbg.regs.rbx;
+        if (std.mem.eql(u8, name, "rcx")) return &self.dbg.regs.rcx;
+        if (std.mem.eql(u8, name, "rdx")) return &self.dbg.regs.rdx;
+        if (std.mem.eql(u8, name, "rsi")) return &self.dbg.regs.rsi;
+        if (std.mem.eql(u8, name, "rdi")) return &self.dbg.regs.rdi;
+        if (std.mem.eql(u8, name, "rbp")) return &self.dbg.regs.rbp;
+        if (std.mem.eql(u8, name, "rsp")) return &self.dbg.regs.rsp;
+        if (std.mem.eql(u8, name, "rip")) return &self.dbg.regs.rip;
+        if (std.mem.eql(u8, name, "r8")) return &self.dbg.regs.r8;
+        if (std.mem.eql(u8, name, "r9")) return &self.dbg.regs.r9;
+        if (std.mem.eql(u8, name, "r10")) return &self.dbg.regs.r10;
+        if (std.mem.eql(u8, name, "r11")) return &self.dbg.regs.r11;
+        if (std.mem.eql(u8, name, "r12")) return &self.dbg.regs.r12;
+        if (std.mem.eql(u8, name, "r13")) return &self.dbg.regs.r13;
+        if (std.mem.eql(u8, name, "r14")) return &self.dbg.regs.r14;
+        if (std.mem.eql(u8, name, "r15")) return &self.dbg.regs.r15;
+        if (std.mem.eql(u8, name, "eflags") or std.mem.eql(u8, name, "rflags")) return &self.dbg.regs.eflags;
         return null;
     }
 
@@ -722,8 +777,12 @@ pub const App = struct {
     fn finishFrame(self: *App) !void {
         if (self.cmd_active) {
             self.screen.raw("\x1b[?25h");
-            const row = self.size.rows - 2;
-            self.screen.moveTo(row, @intCast(2 + self.cmd_len));
+            if (self.size.rows >= 2) {
+                const row = self.size.rows - 2;
+                const maxw: u16 = if (self.size.cols > 2) self.size.cols - 2 else 0;
+                const col: u16 = @min(1 + @as(u16, @intCast(@min(self.cmd_len, maxw))), maxw);
+                self.screen.moveTo(row, col);
+            }
         }
         self.screen.flush();
     }
@@ -803,14 +862,15 @@ pub const App = struct {
 
             var line_buf: [256]u8 = undefined;
 
+            const max_show: usize = if (inner_w >= 72) 6 else if (inner_w >= 58) 4 else 2;
             var bytes_buf: [32]u8 = @splat(0);
             var blen: usize = 0;
             var bi: usize = 0;
-            while (bi < insn.length and bi < 6) : (bi += 1) {
+            while (bi < insn.length and bi < max_show) : (bi += 1) {
                 const part = std.fmt.bufPrint(bytes_buf[blen..], "{x:0>2} ", .{insn.bytes[bi]}) catch break;
                 blen += part.len;
             }
-            if (insn.length > 6) {
+            if (insn.length > max_show) {
                 const part = std.fmt.bufPrint(bytes_buf[blen..], "..", .{}) catch "";
                 blen += part.len;
             }
@@ -871,6 +931,7 @@ pub const App = struct {
         const inner_w: usize = l.regs_w - 2;
         const inner_h: usize = if (l.top_h > 2) l.top_h - 2 else 0;
         const two_cols = inner_w >= 47;
+        const short_regs = inner_w < 23;
 
         const Entry = struct { name: []const u8, value: u64 };
         const entries = [_]Entry{
@@ -903,9 +964,15 @@ pub const App = struct {
             while (col < per_line and idx + col < entries.len) : (col += 1) {
                 const e = entries[idx + col];
                 s.fg(term.Color.dim);
-                s.print("{s: <6} ", .{e.name});
-                s.fg(term.Color.bright_white);
-                s.print("{x:0>16}", .{e.value});
+                if (short_regs) {
+                    s.print("{s: <4}", .{e.name});
+                    s.fg(term.Color.bright_white);
+                    s.print("{x:0>8}", .{e.value & 0xFFFFFFFF});
+                } else {
+                    s.print("{s: <6} ", .{e.name});
+                    s.fg(term.Color.bright_white);
+                    s.print("{x:0>16}", .{e.value});
+                }
                 s.reset();
                 if (col + 1 < per_line) s.raw(" ");
             }
@@ -938,10 +1005,18 @@ pub const App = struct {
             if (n == 8) value = std.mem.readInt(u64, raw[0..8], .little);
 
             s.moveTo(2 + @as(u16, @intCast(row)), l.regs_x + 1);
-            s.fg(term.Color.dim);
-            s.print("0x{x:0>16}", .{addr});
-            s.fg(term.Color.bright_blue);
-            s.print("  {x:0>16}", .{value});
+            if (inner_w >= 36) {
+                s.fg(term.Color.dim);
+                s.print("0x{x:0>16}", .{addr});
+                s.fg(term.Color.bright_blue);
+                s.print("  {x:0>16}", .{value});
+            } else if (inner_w >= 16) {
+                s.fg(term.Color.bright_blue);
+                s.print("{x:0>16}", .{value});
+            } else {
+                s.fg(term.Color.bright_blue);
+                s.print("{x:0>8}", .{value & 0xFFFFFFFF});
+            }
             s.reset();
             row += 1;
         }
@@ -1034,12 +1109,15 @@ pub const App = struct {
         var i: u16 = 0;
         while (i < self.size.cols) : (i += 1) s.raw(" ");
 
+        const maxw: usize = if (self.size.cols > 2) self.size.cols - 2 else 0;
+
         if (self.cmd_active) {
             s.moveTo(row, 0);
             s.fg(term.Color.bright_yellow);
             s.raw(":");
             s.fg(term.Color.bright_white);
-            s.raw(self.cmd[0..self.cmd_len]);
+            const len = @min(self.cmd_len, maxw);
+            s.raw(self.cmd[0..len]);
             s.reset();
             return;
         }
@@ -1047,7 +1125,7 @@ pub const App = struct {
         s.moveTo(row, 0);
         s.fg(term.Color.yellow);
         s.raw(" ");
-        s.raw(self.status[0..self.status_len]);
+        s.raw(self.status[0..@min(self.status_len, maxw)]);
         s.reset();
     }
 

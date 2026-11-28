@@ -2,31 +2,40 @@
 
 A lightweight, x64dbg-inspired TUI debugger for Linux, written in Zig.
 
-rebug is a terminal-native debugger with a disassembly view, live register
-inspection, a memory hex editor/dump, software breakpoints and symbol
-resolution from ELF files.
+rebug is a terminal-native debugger with a live disassembly view, register and
+stack inspection, a memory hex view, breakpoints, symbol resolution and memory
+patching. It talks directly to `ptrace` and reads ELF64 files without external
+dependencies.
 
 ## Status
 
-Work in progress. The project is under active development.
+Early development (`0.1.0`). Expect rough edges and an evolving interface.
 
 ## Features
 
-- x86-64 disassembler (Intel syntax)
-- Interactive TUI with disassembly, registers and hex dump panes
-- Software breakpoints (`int3`)
-- Single-step and continue execution through `ptrace`
-- ELF64 symbol and section parsing
-- Memory reading/writing through `/proc/<pid>/mem`
-- Command line for quick navigation and actions
+- x86-64 disassembler with Intel syntax (SSE, AVX/VEX, endbr64, multi-byte NOPs)
+- Three-pane TUI: disassembly, registers/stack and hex dump
+- Software breakpoints (`int3`) with step-over-on-continue handling
+- Step, step over (`next`), run until return (`finish`) and continue
+- Async continue with `Ctrl-C` interrupt
+- ELF64 symbols, PIE load-base detection and automatic stop at entry point
+- Memory read/write through `/proc/<pid>/mem`
+- Hex navigation and byte patching
+- Symbol names in disassembly and branch annotations
 
 ## Build
 
-Requires Zig 0.17.1 or newer.
+Requires Zig 0.17.1 or newer. Linux x86-64 only.
 
 ```sh
 zig build -Doptimize=ReleaseSafe
-./zig-out/bin/rebug ./program
+./zig-out/bin/rebug /path/to/program
+```
+
+Run the test suite:
+
+```sh
+zig build test
 ```
 
 ## Usage
@@ -35,36 +44,67 @@ zig build -Doptimize=ReleaseSafe
 rebug <program> [args...]
 ```
 
-Run `zig build run -- <program>` during development.
+rebug starts the program under `ptrace`, resolves its load base, sets a
+temporary entry breakpoint and stops at the program entry point.
 
 ### Key bindings
 
 | Key | Action |
 | --- | --- |
-| `s` | single step |
+| `s` / `Enter` | single step |
+| `n` | step over (next) |
+| `f` | run until return (finish) |
 | `c` | continue |
 | `b` | toggle breakpoint at cursor |
-| `g` | go to address (command prompt) |
-| `:`, `Enter` | command prompt |
-| `Tab` | switch focus |
+| `g` | go to address or symbol |
+| `x` | open hex view at address |
+| `:` | command prompt |
+| `Tab` | switch disassembly / hex focus |
 | `j` / `k`, arrows | move cursor |
-| `J` / `K`, PageUp/PageDown | scroll |
+| `J` / `K`, PageUp/PageDown | page through view |
+| `h` / `l` | focus disassembly / hex |
 | `r` | reset view to current instruction |
+| `?` | show quick help |
 | `q` | quit |
+
+While the program is running, `Ctrl-C` interrupts it.
 
 ### Commands
 
 ```
-g <addr>        go to address or symbol
-b <addr>        toggle breakpoint
-break <addr>    toggle breakpoint
-step            single step
-continue        continue execution
-x <addr>        dump memory at address
-regs            show registers
-reset           reset view to RIP
-quit            exit
+g <addr|symbol>       go to address or symbol
+b [addr]              toggle a breakpoint
+x <addr|reg>          open hex view at address
+patch <addr> <hex>    write bytes to memory
+reg <name> <value>    set a register
+s | step              single step
+n | next              step over
+f | finish            run until return
+c | continue          continue execution
+r | reset             reset view to RIP
+quit                  exit
 ```
+
+Addresses accept `0x` hex, decimal, symbols, `symbol+offset` and register names
+such as `rip` or `rsp`. Values can use any of the same forms.
+
+## Layout
+
+```
+src/main.zig       CLI entry and target resolution
+src/app.zig        TUI application, layout and command handling
+src/term.zig       raw terminal, ANSI screen buffer and key decoding
+src/debugger.zig   ptrace wrapper, registers, memory and breakpoints
+src/elf.zig        ELF64 parser, symbols and segment mapping
+src/disasm.zig     x86-64 instruction decoder and Intel-syntax formatter
+```
+
+## Limitations
+
+- x86-64 Linux only
+- Software breakpoints only
+- No DWARF/source-level debugging
+- No multi-thread-aware tracing yet
 
 ## License
 

@@ -1,10 +1,13 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const App = @import("app.zig").App;
 
 const version = "0.1.0";
 
 pub fn main(init: std.process.Init.Minimal) !void {
+    if (builtin.cpu.arch != .x86_64) @compileError("rebug currently supports x86_64 Linux only");
+
     const allocator = std.heap.page_allocator;
     const args = init.args.vector;
 

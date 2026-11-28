@@ -1964,6 +1964,11 @@ test "decode common instructions" {
         .{ .bytes = &.{ 0xB8, 0x2A, 0x00, 0x00, 0x00 }, .text = "mov eax, 0x2a" },
         .{ .bytes = &.{ 0x0F, 0x05 }, .text = "syscall" },
         .{ .bytes = &.{ 0x75, 0xFE }, .text = "jne 0x0" },
+        .{ .bytes = &.{ 0xF3, 0x0F, 0x1E, 0xFA }, .text = "endbr64" },
+        .{ .bytes = &.{ 0x66, 0x0F, 0x72, 0xF1, 0x01 }, .text = "pslld xmm1, 0x1" },
+        .{ .bytes = &.{ 0x66, 0x0F, 0xC6, 0xC0, 0x01 }, .text = "shufpd xmm0, xmm0, 0x1" },
+        .{ .bytes = &.{ 0xC5, 0xF9, 0x6E, 0xD2 }, .text = "vmovd xmm2, edx" },
+        .{ .bytes = &.{ 0xC5, 0xF5, 0xFE, 0xCA }, .text = "vpaddd ymm1, ymm1, ymm2" },
     };
     for (cases) |case| {
         const insn = try decode(case.bytes, 0);
