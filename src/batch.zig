@@ -244,6 +244,29 @@ fn execute(ctx: *Ctx, line: []const u8) !void {
         try ctx.dbg.removeWatchpoint(idx);
         return;
     }
+    if (eql(name, "thread") or eql(name, "tid")) {
+        const arg = it.next() orelse return;
+        const val = std.fmt.parseInt(i64, arg, 10) catch return;
+        var tid: ?i32 = null;
+        if (val > 0) {
+            const v: i32 = @intCast(val);
+            if (ctx.dbg.findThread(v) != null) {
+                tid = v;
+            } else if (val >= 1 and val <= ctx.dbg.threads.items.len) {
+                tid = ctx.dbg.threads.items[@intCast(val - 1)].tid;
+            }
+        }
+        if (tid) |t| {
+            if (ctx.dbg.selectThread(t)) {
+                Out.print("thread {d} rip 0x{x}\n", .{ t, ctx.dbg.regs.rip });
+            } else {
+                Out.print("thread not stopped\n", .{});
+            }
+        } else {
+            Out.print("no such thread\n", .{});
+        }
+        return;
+    }
     if (eql(name, "threads") or eql(name, "thr")) {
         for (ctx.dbg.threads.items) |t| {
             var comm_buf: [64]u8 = @splat(0);
@@ -282,6 +305,41 @@ fn execute(ctx: *Ctx, line: []const u8) !void {
         var len: usize = 64;
         if (it.next()) |tok| len = std.fmt.parseInt(usize, tok, 10) catch len;
         printHex(ctx, addr, len);
+        return;
+    }
+    if (eql(name, "xref") or eql(name, "refs")) {
+        const arg = it.next() orelse return;
+        const target = parseAddress(ctx, arg) orelse {
+            Out.print("unknown address: {s}\n", .{arg});
+            return;
+        };
+        var fields: [128]u64 = undefined;
+        const fc = collectXrefFields(ctx, target, &fields);
+        var starts: [128]u64 = undefined;
+        var sc: usize = 0;
+        for (fields[0..fc]) |end_addr| {
+            const start = resolveInsnStart(ctx, end_addr);
+            var dup = false;
+            var j: usize = 0;
+            while (j < sc) : (j += 1) {
+                if (starts[j] == start) dup = true;
+            }
+            if (dup) continue;
+            starts[sc] = start;
+            sc += 1;
+
+            var label_buf: [128]u8 = undefined;
+            const label = symbolLabel(ctx, start, &label_buf);
+            var text: []const u8 = "";
+            var bytes: [16]u8 = undefined;
+            const n = ctx.dbg.readMemory(start, &bytes) catch 0;
+            if (n > 0) {
+                if (disasm.decode(bytes[0..n], start)) |insn| {
+                    text = insn.mnemonic();
+                } else |_| {}
+            }
+            Out.print("0x{x:0>16} {s} {s}\n", .{ start, label, text });
+        }
         return;
     }
     if (eql(name, "find")) {
@@ -528,6 +586,70 @@ fn unwindRegs(r: debugger.Registers) unwind.Regs {
     regs[15] = r.r15;
     regs[16] = r.rip;
     return regs;
+}
+
+fn collectXrefFields(ctx: *Ctx, target: u64, out: []u64) usize {
+    var count: usize = 0;
+    var scanned: usize = 0;
+    const limit: usize = 96 * 1024 * 1024;
+
+    for (ctx.modules.all_ranges.items) |r| {
+        if ((r.perms & 4) == 0) continue;
+        var addr = r.start;
+        while (addr + 8 <= r.end and scanned < limit and count < out.len) {
+            var chunk: [65536]u8 = undefined;
+            const n = ctx.dbg.readMemory(addr, &chunk) catch break;
+            if (n < 8) break;
+            var i: usize = 0;
+            while (i + 8 <= n and count < out.len) : (i += 1) {
+                const p = addr + i;
+                const v32 = std.mem.readInt(u32, chunk[i..][0..4], .little);
+                const disp: i32 = @bitCast(v32);
+                const from = @as(i64, @intCast(p)) + 4 + disp;
+                var hit = false;
+                if (from == @as(i64, @intCast(target))) {
+                    out[count] = p + 4;
+                    count += 1;
+                    hit = true;
+                }
+                if (!hit and v32 == @as(u32, @truncate(target))) {
+                    out[count] = p + 4;
+                    count += 1;
+                    hit = true;
+                }
+                if (!hit) {
+                    const v64 = std.mem.readInt(u64, chunk[i..][0..8], .little);
+                    if (v64 == target) {
+                        out[count] = p + 8;
+                        count += 1;
+                    }
+                }
+            }
+            scanned += n;
+            if (n < chunk.len) break;
+            addr += if (n > 8) n - 7 else n;
+        }
+        if (scanned >= limit or count >= out.len) break;
+    }
+    return count;
+}
+
+fn resolveInsnStart(ctx: *Ctx, end_addr: u64) u64 {
+    var best: ?u64 = null;
+    var best_len: usize = 999;
+    var s = end_addr -| 15;
+    while (s < end_addr) : (s += 1) {
+        var bytes: [16]u8 = undefined;
+        const n = ctx.dbg.readMemory(s, &bytes) catch break;
+        if (n == 0) break;
+        const insn = disasm.decode(bytes[0..n], s) catch continue;
+        if (insn.length < 4) continue;
+        if (s + insn.length == end_addr and insn.length < best_len) {
+            best = s;
+            best_len = insn.length;
+        }
+    }
+    return best orelse end_addr;
 }
 
 fn parseAddress(ctx: *Ctx, text_in: []const u8) ?u64 {

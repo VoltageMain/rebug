@@ -24,6 +24,7 @@ const BottomMode = enum {
     vectors,
     patches,
     source,
+    xref,
 };
 
 const Patch = struct {
@@ -74,6 +75,9 @@ pub const App = struct {
     java_scroll: usize = 0,
     maps_scroll: usize = 0,
     vec_scroll: usize = 0,
+    panel_scroll: usize = 0,
+    xrefs: [64]u64 = @splat(0),
+    xref_count: usize = 0,
 
     running: bool = true,
     size: term.Size = .{},
@@ -288,6 +292,7 @@ pub const App = struct {
                 'y' => self.copyToClipboard(self.cursor),
                 'R' => self.restart() catch |err| self.setStatusFmt("restart failed: {s}", .{@errorName(err)}),
                 'L' => self.doLineNext() catch |err| self.setStatusFmt("line step failed: {s}", .{@errorName(err)}),
+                'T' => self.doLineStep() catch |err| self.setStatusFmt("line step failed: {s}", .{@errorName(err)}),
                 'o' => self.bottom = if (self.bottom == .console) .hex else .console,
                 'm' => self.bottom = if (self.bottom == .modules) .hex else .modules,
                 't' => self.bottom = if (self.bottom == .threads) .hex else .threads,
@@ -296,6 +301,7 @@ pub const App = struct {
                 'S' => self.bottom = if (self.bottom == .stack) .hex else .stack,
                 'M' => self.bottom = if (self.bottom == .maps) .hex else .maps,
                 'P' => self.bottom = if (self.bottom == .patches) .hex else .patches,
+                'X' => self.bottom = if (self.bottom == .xref) .hex else .xref,
                 'd' => self.bottom = if (self.bottom == .source) .hex else .source,
                 'V' => self.bottom = if (self.bottom == .vectors) .hex else .vectors,
                 'j' => self.moveDown(),
@@ -322,6 +328,8 @@ pub const App = struct {
                     self.maps_scroll -|= self.hexRows();
                 } else if (self.bottom == .vectors) {
                     self.vec_scroll -|= self.hexRows();
+                } else if (self.isListPanel()) {
+                    self.panel_scroll -|= self.hexRows();
                 } else if (self.focus == .disasm) {
                     self.pageUp();
                 } else {
@@ -335,6 +343,8 @@ pub const App = struct {
                     self.maps_scroll +|= self.hexRows();
                 } else if (self.bottom == .vectors) {
                     self.vec_scroll +|= self.hexRows();
+                } else if (self.isListPanel()) {
+                    self.panel_scroll +|= self.hexRows();
                 } else if (self.focus == .disasm) {
                     self.pageDown();
                 } else {
@@ -680,6 +690,41 @@ pub const App = struct {
         try self.runToAddress(self.cursor);
     }
 
+    fn doLineStep(self: *App) !void {
+        if (self.dbg.state != .stopped) {
+            self.setStatus("process is not running");
+            return;
+        }
+        const start = self.modules.location(self.dbg.regs.rip) orelse {
+            try self.doStep();
+            return;
+        };
+        const start_path = start.path;
+        const start_line = start.line;
+
+        var i: usize = 0;
+        while (i < 1000 and self.dbg.state == .stopped) : (i += 1) {
+            const reason = try self.dbg.step();
+            const changed = switch (reason) {
+                .step => false,
+                else => true,
+            };
+            if (changed) {
+                self.afterStop(reason);
+                return;
+            }
+            const loc = self.modules.location(self.dbg.regs.rip) orelse {
+                self.afterStop(.step);
+                return;
+            };
+            if (!std.mem.eql(u8, loc.path, start_path) or loc.line != start_line) {
+                self.afterStop(.step);
+                return;
+            }
+        }
+        self.afterStop(.step);
+    }
+
     fn doLineNext(self: *App) !void {
         if (self.dbg.state != .stopped) {
             self.setStatus("process is not running");
@@ -963,6 +1008,39 @@ pub const App = struct {
             self.doContinue() catch |err| self.setStatusFmt("continue failed: {s}", .{@errorName(err)});
             return;
         }
+        if (std.mem.eql(u8, name, "sline") or std.mem.eql(u8, name, "step-line") or std.mem.eql(u8, name, "stepline")) {
+            self.doLineStep() catch |err| self.setStatusFmt("line step failed: {s}", .{@errorName(err)});
+            return;
+        }
+        if (std.mem.eql(u8, name, "thread") or std.mem.eql(u8, name, "tid")) {
+            const arg = it.next() orelse {
+                self.setStatus("usage: thread <tid|index>");
+                return;
+            };
+            const val = std.fmt.parseInt(i64, arg, 10) catch {
+                self.setStatus("invalid thread id");
+                return;
+            };
+            var tid: ?i32 = null;
+            if (val > 0) {
+                const v: i32 = @intCast(val);
+                if (self.dbg.findThread(v) != null) {
+                    tid = v;
+                } else if (val >= 1 and val <= self.dbg.threads.items.len) {
+                    tid = self.dbg.threads.items[@intCast(val - 1)].tid;
+                }
+            }
+            if (tid) |t| {
+                if (self.dbg.selectThread(t)) {
+                    self.setStatusFmt("switched to thread {d}", .{t});
+                } else {
+                    self.setStatus("thread is not stopped");
+                }
+            } else {
+                self.setStatus("no such thread");
+            }
+            return;
+        }
         if (std.mem.eql(u8, name, "line") or std.mem.eql(u8, name, "nl") or std.mem.eql(u8, name, "nextline")) {
             self.doLineNext() catch |err| self.setStatusFmt("line step failed: {s}", .{@errorName(err)});
             return;
@@ -1056,6 +1134,21 @@ pub const App = struct {
         }
         if (std.mem.eql(u8, name, "threads") or std.mem.eql(u8, name, "thr")) {
             self.bottom = .threads;
+            return;
+        }
+        if (std.mem.eql(u8, name, "xref") or std.mem.eql(u8, name, "refs")) {
+            const arg = it.next() orelse {
+                self.setStatus("usage: xref <addr|symbol>");
+                return;
+            };
+            const target = self.parseAddress(arg) orelse {
+                self.setStatusFmt("unknown address: {s}", .{arg});
+                return;
+            };
+            self.collectXrefs(target);
+            self.bottom = .xref;
+            self.panel_scroll = 0;
+            self.setStatusFmt("{d} xref(s) for 0x{x}", .{ self.xref_count, target });
             return;
         }
         if (std.mem.eql(u8, name, "source") or std.mem.eql(u8, name, "src")) {
@@ -1607,6 +1700,7 @@ pub const App = struct {
             .vectors => self.drawVectors(l),
             .patches => self.drawPatches(l),
             .source => self.drawSource(l),
+            .xref => self.drawXref(l),
         }
         self.drawStatus(l);
         self.drawHelp(l);
@@ -2122,6 +2216,13 @@ pub const App = struct {
         return "";
     }
 
+    fn isListPanel(self: *App) bool {
+        return switch (self.bottom) {
+            .modules, .threads, .breakpoints, .patches, .source, .xref => true,
+            else => false,
+        };
+    }
+
     fn drawModules(self: *App, l: Layout) void {
         const s = &self.screen;
         s.fg(term.Color.gray);
@@ -2134,9 +2235,14 @@ pub const App = struct {
         const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
         if (inner_w == 0) return;
 
+        const total = self.modules.files.items.len;
+        if (total == 0) return;
+        if (self.panel_scroll >= total) self.panel_scroll = total - 1;
+
         var row: usize = 0;
-        for (self.modules.files.items) |*f| {
-            if (row >= inner_h) break;
+        var fi = self.panel_scroll;
+        while (fi < total and row < inner_h) : (fi += 1) {
+            const f = &self.modules.files.items[fi];
             s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
             s.fg(term.Color.bright_cyan);
             s.print("0x{x:0>16} ", .{f.base});
@@ -2177,9 +2283,14 @@ pub const App = struct {
         const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
         if (inner_w == 0) return;
 
+        const total = self.dbg.threads.items.len;
+        if (total == 0) return;
+        if (self.panel_scroll >= total) self.panel_scroll = total - 1;
+
         var row: usize = 0;
-        for (self.dbg.threads.items) |t| {
-            if (row >= inner_h) break;
+        var ti = self.panel_scroll;
+        while (ti < total and row < inner_h) : (ti += 1) {
+            const t = self.dbg.threads.items[ti];
             const current = t.tid == self.dbg.tid;
             const state_name: []const u8 = switch (t.state) {
                 .stopped => "stopped",
@@ -2261,43 +2372,48 @@ pub const App = struct {
         const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
         if (inner_w == 0) return;
 
+        const bp_count = self.dbg.breakpoints.items.len;
+        const wp_count = self.dbg.watchpoints.items.len;
+        const total = bp_count + wp_count;
+        if (total == 0) return;
+        if (self.panel_scroll >= total) self.panel_scroll = total - 1;
+
         var row: usize = 0;
-
-        for (self.dbg.breakpoints.items, 0..) |bp, i| {
-            if (row >= inner_h) return;
-            var label_buf: [128]u8 = undefined;
-            const label = self.symbolLabel(bp.addr, &label_buf);
-            var buf: [200]u8 = undefined;
-            const cond = if (bp.cond) |c| c else "";
-            const line = std.fmt.bufPrint(&buf, "{d}. 0x{x:0>16}  {s}  hits {d}  {s} {s}{s}", .{
-                i + 1,
-                bp.addr,
-                if (bp.enabled) "on " else "off",
-                bp.hits,
-                label,
-                if (cond.len > 0) "if " else "",
-                cond,
-            }) catch "breakpoint";
-            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
-            if (bp.enabled) s.fg(term.Color.bright_red) else s.fg(term.Color.dim);
-            s.raw(line[0..@min(line.len, inner_w)]);
-            s.reset();
-            row += 1;
-        }
-
-        for (self.dbg.watchpoints.items) |wp| {
-            if (row >= inner_h) return;
-            var buf: [160]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "dr{d} 0x{x:0>16}  size {d}  {s}", .{
-                wp.index,
-                wp.addr,
-                wp.size,
-                if (wp.kind == .write) "write" else "read/write",
-            }) catch "watchpoint";
-            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
-            s.fg(term.Color.bright_magenta);
-            s.raw(line[0..@min(line.len, inner_w)]);
-            s.reset();
+        var idx = self.panel_scroll;
+        while (idx < total and row < inner_h) : (idx += 1) {
+            if (idx < bp_count) {
+                const bp = self.dbg.breakpoints.items[idx];
+                var label_buf: [128]u8 = undefined;
+                const label = self.symbolLabel(bp.addr, &label_buf);
+                var buf: [200]u8 = undefined;
+                const cond = if (bp.cond) |c| c else "";
+                const line = std.fmt.bufPrint(&buf, "{d}. 0x{x:0>16}  {s}  hits {d}  {s} {s}{s}", .{
+                    idx + 1,
+                    bp.addr,
+                    if (bp.enabled) "on " else "off",
+                    bp.hits,
+                    label,
+                    if (cond.len > 0) "if " else "",
+                    cond,
+                }) catch "breakpoint";
+                s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+                if (bp.enabled) s.fg(term.Color.bright_red) else s.fg(term.Color.dim);
+                s.raw(line[0..@min(line.len, inner_w)]);
+                s.reset();
+            } else {
+                const wp = self.dbg.watchpoints.items[idx - bp_count];
+                var buf: [160]u8 = undefined;
+                const line = std.fmt.bufPrint(&buf, "dr{d} 0x{x:0>16}  size {d}  {s}", .{
+                    wp.index,
+                    wp.addr,
+                    wp.size,
+                    if (wp.kind == .write) "write" else "read/write",
+                }) catch "watchpoint";
+                s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+                s.fg(term.Color.bright_magenta);
+                s.raw(line[0..@min(line.len, inner_w)]);
+                s.reset();
+            }
             row += 1;
         }
     }
@@ -2538,9 +2654,15 @@ pub const App = struct {
             return;
         }
 
+        const total = self.patches.items.len;
+        if (total == 0) return;
+        if (self.panel_scroll >= total) self.panel_scroll = total - 1;
+
         var row: usize = 0;
-        for (self.patches.items, 0..) |p, i| {
-            if (row >= inner_h) break;
+        var pi = self.panel_scroll;
+        while (pi < total and row < inner_h) : (pi += 1) {
+            const p = self.patches.items[pi];
+            const i = pi;
             var hexbuf: [64]u8 = @splat(0);
             var hlen: usize = 0;
             for (p.patched[0..@min(p.patched.len, 12)]) |b| {
@@ -2556,6 +2678,134 @@ pub const App = struct {
             }) catch "patch";
             s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
             s.fg(term.Color.bright_yellow);
+            s.raw(line[0..@min(line.len, inner_w)]);
+            s.reset();
+            row += 1;
+        }
+    }
+
+    fn collectXrefs(self: *App, target: u64) void {
+        self.xref_count = 0;
+        var fields: [128]u64 = undefined;
+        var field_count: usize = 0;
+        var scanned: usize = 0;
+        const limit: usize = 96 * 1024 * 1024;
+
+        for (self.modules.all_ranges.items) |r| {
+            if ((r.perms & 4) == 0) continue;
+            var addr = r.start;
+            while (addr + 8 <= r.end and scanned < limit and field_count < fields.len) {
+                var chunk: [65536]u8 = undefined;
+                const n = self.dbg.readMemory(addr, &chunk) catch break;
+                if (n < 8) break;
+
+                var i: usize = 0;
+                while (i + 8 <= n and field_count < fields.len) : (i += 1) {
+                    const p = addr + i;
+                    const v32 = std.mem.readInt(u32, chunk[i..][0..4], .little);
+                    const disp: i32 = @bitCast(v32);
+                    const from = @as(i64, @intCast(p)) + 4 + disp;
+                    var hit = false;
+                    if (from == @as(i64, @intCast(target))) {
+                        fields[field_count] = p + 4;
+                        field_count += 1;
+                        hit = true;
+                    }
+                    if (!hit and v32 == @as(u32, @truncate(target))) {
+                        fields[field_count] = p + 4;
+                        field_count += 1;
+                        hit = true;
+                    }
+                    if (!hit) {
+                        const v64 = std.mem.readInt(u64, chunk[i..][0..8], .little);
+                        if (v64 == target) {
+                            fields[field_count] = p + 8;
+                            field_count += 1;
+                        }
+                    }
+                }
+
+                scanned += n;
+                if (n < chunk.len) break;
+                addr += if (n > 8) n - 7 else n;
+            }
+            if (scanned >= limit or field_count >= fields.len) break;
+        }
+
+        for (fields[0..field_count]) |end_addr| {
+            const start = self.resolveInsnStart(end_addr);
+            var dup = false;
+            var i: usize = 0;
+            while (i < self.xref_count) : (i += 1) {
+                if (self.xrefs[i] == start) dup = true;
+            }
+            if (dup) continue;
+            if (self.xref_count < self.xrefs.len) {
+                self.xrefs[self.xref_count] = start;
+                self.xref_count += 1;
+            }
+        }
+    }
+
+    fn resolveInsnStart(self: *App, end_addr: u64) u64 {
+        var best: ?u64 = null;
+        var best_len: usize = 999;
+        var s = end_addr -| 15;
+        while (s < end_addr) : (s += 1) {
+            var bytes: [16]u8 = undefined;
+            const n = self.dbg.readMemory(s, &bytes) catch break;
+            if (n == 0) break;
+            const insn = disasm.decode(bytes[0..n], s) catch continue;
+            if (insn.length < 4) continue;
+            if (s + insn.length == end_addr and insn.length < best_len) {
+                best = s;
+                best_len = insn.length;
+            }
+        }
+        return best orelse end_addr;
+    }
+
+    fn drawXref(self: *App, l: Layout) void {
+        const s = &self.screen;
+        s.fg(term.Color.gray);
+        s.box(l.bottom_y, 0, l.width, l.bottom_h);
+        s.fg(term.Color.bright_white);
+        s.print(" Xrefs ({d}) ", .{self.xref_count});
+        s.reset();
+
+        const inner_w: usize = if (l.width > 2) l.width - 2 else 0;
+        const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
+        if (inner_w == 0) return;
+
+        if (self.xref_count == 0) {
+            s.moveTo(l.bottom_y + 1, 1);
+            s.fg(term.Color.dim);
+            s.raw("(no xrefs)");
+            s.reset();
+            return;
+        }
+        if (self.panel_scroll >= self.xref_count) self.panel_scroll = self.xref_count - 1;
+
+        var row: usize = 0;
+        var i = self.panel_scroll;
+        while (i < self.xref_count and row < inner_h) : (i += 1) {
+            const addr = self.xrefs[i];
+            var label_buf: [128]u8 = undefined;
+            const label = self.symbolLabel(addr, &label_buf);
+
+            var text: []const u8 = "";
+            var bytes: [16]u8 = undefined;
+            const n = self.dbg.readMemory(addr, &bytes) catch 0;
+            if (n > 0) {
+                if (disasm.decode(bytes[0..n], addr)) |insn| {
+                    text = insn.mnemonic();
+                } else |_| {}
+            }
+
+            var buf: [240]u8 = undefined;
+            const line = std.fmt.bufPrint(&buf, "0x{x:0>16}  {s}  {s}", .{ addr, label, text }) catch "";
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            s.fg(term.Color.bright_cyan);
             s.raw(line[0..@min(line.len, inner_w)]);
             s.reset();
             row += 1;

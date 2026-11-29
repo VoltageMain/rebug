@@ -5,7 +5,7 @@ const App = @import("app.zig").App;
 const batch = @import("batch.zig");
 const debugger = @import("debugger.zig");
 
-const version = "0.4.0";
+const version = "0.5.0";
 
 pub fn main(init: std.process.Init.Minimal) !void {
     if (builtin.cpu.arch != .x86_64) @compileError("rebug currently supports x86_64 Linux only");

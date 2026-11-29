@@ -9,7 +9,7 @@ and parses ELF64 files without external dependencies.
 
 ## Status
 
-Development snapshot (`0.4.0`). Expect rough edges and an evolving interface.
+Development snapshot (`0.5.0`). Expect rough edges and an evolving interface.
 
 ## Features
 
@@ -34,6 +34,9 @@ Development snapshot (`0.4.0`). Expect rough edges and an evolving interface.
 - Batch/script mode (`--batch`, `-ex`, `-x`) for reproducible sessions and CI
 - Restart with breakpoints and watchpoints preserved
 - Follow-exec for launchers and self-exec programs, with image/module refresh
+- Follow-fork in parent mode: child is detached with breakpoints removed safely
+- Thread switching (`thread <tid|index>`) with per-thread registers/stacks
+- Cross-reference search (`xref <addr|symbol>`) with an xref pane
 - Session save/load, command history and thread names
 - OSC 52 clipboard copy of an address
 
@@ -112,6 +115,8 @@ resolved from `/proc/<pid>/maps` and their ELF dynamic symbols automatically.
 | `M` | memory map pane |
 | `P` | patch history pane |
 | `L` | step to next source line |
+| `T` | source step (into calls) |
+| `X` | xref pane |
 | `R` | restart spawned program |
 | `B` | breakpoints and watchpoints pane |
 | `r` | reset view to current instruction |
@@ -141,6 +146,9 @@ reg <name> <value>     set a register
 s [count]              single step (optionally N times)
 n | next               step over
 line | nl | nextline   step to next source line
+sline | step-line      source step into calls
+thread <tid|index>     switch current thread
+xref <addr|symbol>     find code references to an address
 threads                list threads and names
 set follow-exec on|off follow exec events
 show follow-exec       show setting
@@ -181,7 +189,8 @@ src/disasm.zig     x86-64 instruction decoder and Intel-syntax formatter
 - x86-64 Linux only
 - Software breakpoints and x86 debug-register watchpoints only
 - DWARF source pane is read-only; no source-level stepping yet
-- Follow-fork memory access is not implemented (follow-exec is supported)
+- Follow-fork child mode is not supported; parent mode detaches the child safely
+- Follow-exec is supported
 - No core-dump loading yet
 - Inferior stdin is connected to `/dev/null`
 

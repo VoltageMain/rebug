@@ -141,6 +141,7 @@ pub const Debugger = struct {
     breakpoints: std.ArrayList(Breakpoint) = .empty,
     watchpoints: std.ArrayList(Watchpoint) = .empty,
     threads: std.ArrayList(Thread) = .empty,
+    pending_detach: std.ArrayList(linux.pid_t) = .empty,
 
     pending_hit: ?u64 = null,
     stepping: bool = false,
@@ -159,6 +160,7 @@ pub const Debugger = struct {
         self.breakpoints.deinit(allocator);
         self.watchpoints.deinit(allocator);
         self.threads.deinit(allocator);
+        self.pending_detach.deinit(allocator);
         self.* = undefined;
     }
 
@@ -200,7 +202,8 @@ pub const Debugger = struct {
         if (linux.errno(wr) != .SUCCESS) return Error.WaitFailed;
         if (!linux.W.IFSTOPPED(status)) return Error.ExecFailed;
 
-        const opts = linux.PTRACE.O.EXITKILL | linux.PTRACE.O.TRACECLONE | linux.PTRACE.O.TRACEEXEC;
+        const opts = linux.PTRACE.O.EXITKILL | linux.PTRACE.O.TRACECLONE | linux.PTRACE.O.TRACEEXEC |
+            linux.PTRACE.O.TRACEFORK | linux.PTRACE.O.TRACEVFORK;
         const opt_rc = linux.ptrace(linux.PTRACE.SETOPTIONS, pid, 0, opts, 0);
         if (linux.errno(opt_rc) != .SUCCESS) return Error.PtraceFailed;
 
@@ -221,7 +224,8 @@ pub const Debugger = struct {
         const tids = try listTasks(allocator, pid);
         defer allocator.free(tids);
 
-        const opts = linux.PTRACE.O.EXITKILL | linux.PTRACE.O.TRACECLONE | linux.PTRACE.O.TRACEEXEC;
+        const opts = linux.PTRACE.O.EXITKILL | linux.PTRACE.O.TRACECLONE | linux.PTRACE.O.TRACEEXEC |
+            linux.PTRACE.O.TRACEFORK | linux.PTRACE.O.TRACEVFORK;
         var seized_count: usize = 0;
         for (tids) |tid| {
             const rc = linux.ptrace(linux.PTRACE.SEIZE, tid, 0, opts, 0);
@@ -342,6 +346,20 @@ pub const Debugger = struct {
         t.pending_hit = self.pending_hit;
         t.stepping = self.stepping;
         t.stop_signal = self.stop_signal;
+    }
+
+    pub fn selectThread(self: *Debugger, tid: linux.pid_t) bool {
+        const t = self.findThread(tid) orelse return false;
+        if (t.state != .stopped) return false;
+        self.loadThread(tid);
+        return true;
+    }
+
+    pub fn currentThreadIndex(self: *Debugger) ?usize {
+        for (self.threads.items, 0..) |t, i| {
+            if (t.tid == self.tid) return i;
+        }
+        return null;
     }
 
     pub fn threadCount(self: *Debugger) usize {
@@ -471,7 +489,26 @@ pub const Debugger = struct {
         }
 
         const event = t.event;
-        if (event == linux.PTRACE.EVENT.CLONE or event == linux.PTRACE.EVENT.FORK or event == linux.PTRACE.EVENT.VFORK) {
+
+        if (self.takePendingDetach(tid)) {
+            self.detachForkedChild(tid);
+            return .running;
+        }
+
+        if (event == linux.PTRACE.EVENT.FORK or event == linux.PTRACE.EVENT.VFORK) {
+            var msg: usize = 0;
+            const rc = linux.ptrace(linux.PTRACE.GETEVENTMSG, tid, 0, @intFromPtr(&msg), 0);
+            if (linux.errno(rc) == .SUCCESS) {
+                const ntid: linux.pid_t = @intCast(msg);
+                _ = try self.ensureThread(ntid);
+                try self.pending_detach.append(self.allocator, ntid);
+            }
+            _ = linux.ptrace(linux.PTRACE.CONT, tid, 0, 0, 0);
+            self.markRunning(tid);
+            return .running;
+        }
+
+        if (event == linux.PTRACE.EVENT.CLONE) {
             var msg: usize = 0;
             const rc = linux.ptrace(linux.PTRACE.GETEVENTMSG, tid, 0, @intFromPtr(&msg), 0);
             if (linux.errno(rc) == .SUCCESS) {
@@ -718,6 +755,46 @@ pub const Debugger = struct {
             _ = linux.kill(self.pid, .KILL);
             self.pid = -1;
             self.tid = -1;
+        }
+    }
+
+    fn takePendingDetach(self: *Debugger, tid: linux.pid_t) bool {
+        var i: usize = 0;
+        while (i < self.pending_detach.items.len) : (i += 1) {
+            if (self.pending_detach.items[i] == tid) {
+                _ = self.pending_detach.orderedRemove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn detachForkedChild(self: *Debugger, tid: linux.pid_t) void {
+        var path_buf: [64]u8 = @splat(0);
+        const path = std.fmt.bufPrint(path_buf[0..63], "/proc/{d}/mem", .{tid}) catch {
+            _ = linux.ptrace(linux.PTRACE.DETACH, tid, 0, 0, 0);
+            return;
+        };
+        path_buf[path.len] = 0;
+        const z: [*:0]const u8 = @ptrCast(&path_buf);
+        const rc = linux.openat(linux.AT.FDCWD, z, .{ .ACCMODE = .RDWR }, 0);
+        if (linux.errno(rc) == .SUCCESS) {
+            const fd: linux.fd_t = @intCast(rc);
+            for (self.breakpoints.items) |bp| {
+                if (!bp.enabled) continue;
+                var one = [_]u8{bp.original};
+                _ = linux.pwrite(fd, one[0..].ptr, 1, @intCast(bp.addr));
+            }
+            _ = linux.close(fd);
+        }
+
+        _ = linux.ptrace(linux.PTRACE.DETACH, tid, 0, 0, 0);
+        var i: usize = 0;
+        while (i < self.threads.items.len) : (i += 1) {
+            if (self.threads.items[i].tid == tid) {
+                _ = self.threads.orderedRemove(i);
+                break;
+            }
         }
     }
 
