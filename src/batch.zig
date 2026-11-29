@@ -1,0 +1,607 @@
+const std = @import("std");
+const linux = std.os.linux;
+const debugger = @import("debugger.zig");
+const elfmod = @import("elf.zig");
+const modulesmod = @import("modules.zig");
+const disasm = @import("disasm.zig");
+const unwind = @import("unwind.zig");
+
+const Out = struct {
+    fn write(s: []const u8) void {
+        var off: usize = 0;
+        while (off < s.len) {
+            const rc = linux.write(linux.STDOUT_FILENO, s[off..].ptr, s.len - off);
+            if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+            off += rc;
+        }
+    }
+
+    fn print(comptime fmt: []const u8, args: anytype) void {
+        var buf: [4096]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
+        write(s);
+    }
+};
+
+const Ctx = struct {
+    allocator: std.mem.Allocator,
+    dbg: debugger.Debugger,
+    elf: elfmod.Elf,
+    data: []u8,
+    path: [:0]const u8,
+    owns_path: bool = false,
+    base: u64,
+    modules: modulesmod.Modules,
+    had_error: bool = false,
+    quit: bool = false,
+
+    fn deinit(self: *Ctx) void {
+        self.modules.deinit();
+        self.dbg.deinit(self.allocator);
+        self.elf.deinit(self.allocator);
+        self.allocator.free(self.data);
+        if (self.owns_path) self.allocator.free(self.path);
+    }
+};
+
+pub fn run(
+    allocator: std.mem.Allocator,
+    target: ?[:0]const u8,
+    attach_pid: ?linux.pid_t,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]const u8,
+    commands: []const []const u8,
+) !u8 {
+    var path: [:0]const u8 = undefined;
+    if (attach_pid) |pid| {
+        path = try readExePath(allocator, pid);
+    } else {
+        path = target.?;
+    }
+    errdefer if (attach_pid != null) allocator.free(path);
+
+    const data = try debugger.Debugger.readFileAlloc(allocator, path, 512 * 1024 * 1024);
+    errdefer allocator.free(data);
+    var elf = try elfmod.Elf.init(allocator, data);
+    errdefer elf.deinit(allocator);
+
+    var dbg = debugger.Debugger.init(allocator);
+    errdefer dbg.deinit(allocator);
+
+    if (attach_pid) |pid| {
+        try dbg.attach(allocator, pid);
+    } else {
+        try dbg.spawn(path.ptr, argv, envp, -1);
+    }
+
+    var ctx = Ctx{
+        .allocator = allocator,
+        .dbg = dbg,
+        .elf = elf,
+        .data = data,
+        .path = path,
+        .owns_path = attach_pid != null,
+        .base = 0,
+        .modules = modulesmod.Modules.init(allocator),
+    };
+    defer ctx.deinit();
+
+    ctx.base = findBase(&ctx) orelse 0;
+    const entry = ctx.base + ctx.elf.entry;
+
+    if (attach_pid == null) {
+        if (ctx.base != 0 or !ctx.elf.isPie()) {
+            if (ctx.dbg.regs.rip != entry) {
+                _ = ctx.dbg.toggleBreakpoint(allocator, entry) catch {};
+                _ = ctx.dbg.cont() catch {};
+                ctx.dbg.removeBreakpoint(entry) catch {};
+                ctx.dbg.clearPending();
+            }
+        }
+    }
+
+    ctx.modules.refresh(ctx.dbg.pid) catch {};
+
+    if (ctx.dbg.state != .stopped) {
+        describe(&ctx);
+    }
+
+    for (commands) |cmd_line| {
+        const line = std.mem.trim(u8, cmd_line, " \t\r\n");
+        if (line.len == 0 or line[0] == '#') continue;
+        execute(&ctx, line) catch |err| {
+            Out.print("error: {s}\n", .{@errorName(err)});
+            ctx.had_error = true;
+        };
+        if (ctx.quit) break;
+    }
+
+    if (ctx.dbg.pid > 0) ctx.dbg.kill();
+    return if (ctx.had_error) 1 else 0;
+}
+
+fn execute(ctx: *Ctx, line: []const u8) !void {
+    var it = std.mem.tokenizeAny(u8, line, " \t");
+    const name = it.next() orelse return;
+
+    if (eql(name, "quit") or eql(name, "q")) {
+        ctx.quit = true;
+        return;
+    }
+    if (eql(name, "c") or eql(name, "continue") or eql(name, "run")) {
+        const reason = try ctx.dbg.cont();
+        describeReason(ctx, reason);
+        return;
+    }
+    if (eql(name, "s") or eql(name, "step") or eql(name, "si")) {
+        var count: usize = 1;
+        if (it.next()) |tok| count = std.fmt.parseInt(usize, tok, 10) catch 1;
+        var i: usize = 0;
+        while (i < count and ctx.dbg.state == .stopped) : (i += 1) {
+            const reason = try ctx.dbg.step();
+            if (i + 1 == count) describeReason(ctx, reason);
+        }
+        return;
+    }
+    if (eql(name, "n") or eql(name, "next")) {
+        try doNext(ctx);
+        return;
+    }
+    if (eql(name, "f") or eql(name, "finish")) {
+        try doFinish(ctx);
+        return;
+    }
+    if (eql(name, "u") or eql(name, "until")) {
+        const arg = it.next() orelse {
+            Out.print("usage: until <addr|symbol>\n", .{});
+            return;
+        };
+        const addr = parseAddress(ctx, arg) orelse {
+            Out.print("unknown address: {s}\n", .{arg});
+            ctx.had_error = true;
+            return;
+        };
+        if (addr == ctx.dbg.regs.rip) {
+            const reason = try ctx.dbg.step();
+            describeReason(ctx, reason);
+        } else {
+            try runTo(ctx, addr);
+        }
+        return;
+    }
+    if (eql(name, "b") or eql(name, "break")) {
+        var addr = ctx.dbg.regs.rip;
+        var cond_buf: [256]u8 = @splat(0);
+        var cond_len: usize = 0;
+        if (it.next()) |a| {
+            if (eql(a, "if")) {
+                cond_len = collectCondition(&it, &cond_buf);
+            } else {
+                addr = parseAddress(ctx, a) orelse {
+                    Out.print("unknown address: {s}\n", .{a});
+                    ctx.had_error = true;
+                    return;
+                };
+                if (it.next()) |t| {
+                    if (eql(t, "if")) cond_len = collectCondition(&it, &cond_buf);
+                }
+            }
+        }
+        _ = try ctx.dbg.toggleBreakpoint(ctx.allocator, addr);
+        if (cond_len > 0) {
+            _ = try ctx.dbg.setBreakpointCondition(ctx.allocator, addr, cond_buf[0..cond_len]);
+            Out.print("breakpoint 0x{x} if {s}\n", .{ addr, cond_buf[0..cond_len] });
+        } else {
+            Out.print("breakpoint 0x{x}\n", .{addr});
+        }
+        return;
+    }
+    if (eql(name, "cond")) {
+        const addr_s = it.next() orelse return;
+        const addr = parseAddress(ctx, addr_s) orelse return;
+        var cond_buf: [256]u8 = @splat(0);
+        const cond_len = collectCondition(&it, &cond_buf);
+        if (cond_len > 0) _ = try ctx.dbg.setBreakpointCondition(ctx.allocator, addr, cond_buf[0..cond_len]);
+        return;
+    }
+    if (eql(name, "watch")) {
+        const addr_s = it.next() orelse return;
+        const addr = parseAddress(ctx, addr_s) orelse return;
+        var size: u8 = 8;
+        var kind: debugger.WatchKind = .write;
+        if (it.next()) |tok| {
+            if (eql(tok, "rw")) {
+                kind = .read_write;
+            } else {
+                size = std.fmt.parseInt(u8, tok, 10) catch size;
+            }
+        }
+        const idx = try ctx.dbg.addWatchpoint(ctx.allocator, addr, size, kind);
+        Out.print("watchpoint dr{d} 0x{x}\n", .{ idx, addr });
+        return;
+    }
+    if (eql(name, "unwatch")) {
+        const tok = it.next() orelse return;
+        const idx = std.fmt.parseInt(usize, tok, 10) catch return;
+        try ctx.dbg.removeWatchpoint(idx);
+        return;
+    }
+    if (eql(name, "regs") or eql(name, "info registers")) {
+        printRegs(ctx);
+        return;
+    }
+    if (eql(name, "bt") or eql(name, "backtrace")) {
+        printBacktrace(ctx);
+        return;
+    }
+    if (eql(name, "x") or eql(name, "dump")) {
+        const addr_s = it.next() orelse return;
+        const addr = parseAddress(ctx, addr_s) orelse {
+            Out.print("unknown address: {s}\n", .{addr_s});
+            return;
+        };
+        var len: usize = 64;
+        if (it.next()) |tok| len = std.fmt.parseInt(usize, tok, 10) catch len;
+        printHex(ctx, addr, len);
+        return;
+    }
+    if (eql(name, "find")) {
+        const pat_s = it.next() orelse return;
+        var pat: [64]u8 = @splat(0);
+        var mask: [64]u8 = @splat(0);
+        const plen = parsePattern(pat_s, &pat, &mask) orelse {
+            Out.print("invalid pattern\n", .{});
+            return;
+        };
+        if (findPattern(ctx, pat[0..plen], mask[0..plen])) |addr| {
+            Out.print("found 0x{x}\n", .{addr});
+        } else {
+            Out.print("not found\n", .{});
+        }
+        return;
+    }
+
+    Out.print("unknown command: {s}\n", .{name});
+    ctx.had_error = true;
+}
+
+fn describe(ctx: *Ctx) void {
+    switch (ctx.dbg.state) {
+        .stopped => {
+            Out.print("stopped at 0x{x}\n", .{ctx.dbg.regs.rip});
+        },
+        .exited => Out.print("exited with code {d}\n", .{ctx.dbg.exit_code}),
+        .signalled => Out.print("terminated by signal {d}\n", .{ctx.dbg.term_signal}),
+        .running => Out.print("running\n", .{}),
+    }
+}
+
+fn describeReason(ctx: *Ctx, reason: debugger.StopReason) void {
+    switch (reason) {
+        .breakpoint => |addr| Out.print("breakpoint at 0x{x}\n", .{addr}),
+        .watchpoint => |addr| Out.print("watchpoint at 0x{x}\n", .{addr}),
+        .step => Out.print("stopped at 0x{x}\n", .{ctx.dbg.regs.rip}),
+        .signal => |sig| Out.print("signal {d} at 0x{x}\n", .{ sig, ctx.dbg.regs.rip }),
+        .exited => |code| Out.print("exited with code {d}\n", .{code}),
+        .signalled => |sig| Out.print("terminated by signal {d}\n", .{sig}),
+        .none => describe(ctx),
+    }
+}
+
+fn runTo(ctx: *Ctx, addr: u64) !void {
+    var added = false;
+    if (ctx.dbg.findBreakpoint(addr) == null) {
+        _ = try ctx.dbg.toggleBreakpoint(ctx.allocator, addr);
+        added = true;
+    }
+    const reason = try ctx.dbg.cont();
+    if (added) ctx.dbg.removeBreakpoint(addr) catch {};
+    describeReason(ctx, reason);
+}
+
+fn doNext(ctx: *Ctx) !void {
+    var bytes: [16]u8 = undefined;
+    const n = ctx.dbg.readMemory(ctx.dbg.regs.rip, &bytes) catch 0;
+    const insn = disasm.decode(bytes[0..n], ctx.dbg.regs.rip) catch null;
+    if (insn != null and insn.?.is_call) {
+        try runTo(ctx, ctx.dbg.regs.rip + insn.?.length);
+    } else {
+        const reason = try ctx.dbg.step();
+        describeReason(ctx, reason);
+    }
+}
+
+fn doFinish(ctx: *Ctx) !void {
+    var stack_addr = ctx.dbg.regs.rsp;
+    if (symbolStart(ctx, ctx.dbg.regs.rip)) |start| {
+        if (ctx.dbg.regs.rip >= start + 4) {
+            var prologue: [4]u8 = undefined;
+            const pn = ctx.dbg.readMemory(start, &prologue) catch 0;
+            if (pn == 4 and (prologue[0] == 0x55 or prologue[0] == 0xCC) and
+                prologue[1] == 0x48 and prologue[2] == 0x89 and prologue[3] == 0xE5)
+            {
+                stack_addr = ctx.dbg.regs.rbp + 8;
+            }
+        }
+    }
+    var raw: [8]u8 = undefined;
+    const n = ctx.dbg.readMemory(stack_addr, &raw) catch 0;
+    if (n != 8) {
+        Out.print("cannot read return address\n", .{});
+        return;
+    }
+    const ret = std.mem.readInt(u64, raw[0..8], .little);
+    try runTo(ctx, ret);
+}
+
+fn printRegs(ctx: *Ctx) void {
+    const r = ctx.dbg.regs;
+    Out.print("rax {x:0>16} rbx {x:0>16} rcx {x:0>16} rdx {x:0>16}\n", .{ r.rax, r.rbx, r.rcx, r.rdx });
+    Out.print("rsi {x:0>16} rdi {x:0>16} rbp {x:0>16} rsp {x:0>16}\n", .{ r.rsi, r.rdi, r.rbp, r.rsp });
+    Out.print("r8  {x:0>16} r9  {x:0>16} r10 {x:0>16} r11 {x:0>16}\n", .{ r.r8, r.r9, r.r10, r.r11 });
+    Out.print("r12 {x:0>16} r13 {x:0>16} r14 {x:0>16} r15 {x:0>16}\n", .{ r.r12, r.r13, r.r14, r.r15 });
+    Out.print("rip {x:0>16} eflags {x:0>16}\n", .{ r.rip, r.eflags });
+}
+
+fn printHex(ctx: *Ctx, addr: u64, len: usize) void {
+    var off: usize = 0;
+    while (off < len) {
+        const a = addr + off;
+        const row_len = @min(16, len - off);
+        var bytes: [16]u8 = @splat(0);
+        const n = ctx.dbg.readMemory(a, bytes[0..row_len]) catch 0;
+        Out.print("0x{x:0>16}  ", .{a});
+        var i: usize = 0;
+        while (i < 16) : (i += 1) {
+            if (i < n) Out.print("{x:0>2} ", .{bytes[i]}) else Out.print("   ", .{});
+        }
+        Out.print(" ", .{});
+        i = 0;
+        while (i < n) : (i += 1) {
+            const ch = bytes[i];
+            if (ch >= 0x20 and ch < 0x7F) Out.print("{c}", .{ch}) else Out.print(".", .{});
+        }
+        Out.print("\n", .{});
+        off += n;
+        if (n < row_len) break;
+    }
+}
+
+fn printBacktrace(ctx: *Ctx) void {
+    var regs = unwindRegs(ctx.dbg.regs);
+    var depth: usize = 0;
+    while (depth < 32) : (depth += 1) {
+        const pc = regs[16];
+        const file = ctx.modules.fileForAddr(pc) orelse break;
+        const elf = file.elf orelse break;
+        var label_buf: [128]u8 = undefined;
+        const label = symbolLabel(ctx, pc, &label_buf);
+        Out.print("#{d} 0x{x:0>16} {s}\n", .{ depth, pc, label });
+
+        const step = unwind.compute(elf, file.base, regs) catch break;
+        var raw: [8]u8 = undefined;
+        const n = ctx.dbg.readMemory(step.ra_location, &raw) catch 0;
+        if (n != 8) break;
+        const ret = std.mem.readInt(u64, raw[0..8], .little);
+        var new_rbp = regs[6];
+        if (step.rbp_location) |loc| {
+            var b: [8]u8 = undefined;
+            if ((ctx.dbg.readMemory(loc, &b) catch 0) == 8) new_rbp = std.mem.readInt(u64, b[0..8], .little);
+        } else if (step.rbp_undefined) {
+            new_rbp = 0;
+        }
+        if (ret == 0 or ret == pc) break;
+        regs = @splat(0);
+        regs[16] = ret;
+        regs[7] = step.cfa;
+        regs[6] = new_rbp;
+    }
+}
+
+fn unwindRegs(r: debugger.Registers) unwind.Regs {
+    var regs: unwind.Regs = @splat(0);
+    regs[0] = r.rax;
+    regs[1] = r.rdx;
+    regs[2] = r.rcx;
+    regs[3] = r.rbx;
+    regs[4] = r.rsi;
+    regs[5] = r.rdi;
+    regs[6] = r.rbp;
+    regs[7] = r.rsp;
+    regs[8] = r.r8;
+    regs[9] = r.r9;
+    regs[10] = r.r10;
+    regs[11] = r.r11;
+    regs[12] = r.r12;
+    regs[13] = r.r13;
+    regs[14] = r.r14;
+    regs[15] = r.r15;
+    regs[16] = r.rip;
+    return regs;
+}
+
+fn parseAddress(ctx: *Ctx, text_in: []const u8) ?u64 {
+    const text = if (text_in.len > 0 and text_in[0] == '$') text_in[1..] else text_in;
+    if (text.len == 0) return null;
+
+    if (registerValue(ctx.dbg.regs, text)) |v| return v;
+
+    if (std.mem.startsWith(u8, text, "0x") or std.mem.startsWith(u8, text, "0X")) {
+        return std.fmt.parseInt(u64, text[2..], 16) catch null;
+    }
+    if (std.mem.indexOfScalar(u8, text, '+')) |plus| {
+        const sym = text[0..plus];
+        const off_s = text[plus + 1 ..];
+        const base_val = ctx.modules.lookupAddress(sym) orelse ctx.elf.lookupAddress(sym) orelse return null;
+        const extra = if (std.mem.startsWith(u8, off_s, "0x"))
+            std.fmt.parseInt(u64, off_s[2..], 16) catch return null
+        else
+            std.fmt.parseInt(u64, off_s, 10) catch return null;
+        return base_val + extra;
+    }
+    if (std.ascii.isDigit(text[0])) {
+        return std.fmt.parseInt(u64, text, 10) catch null;
+    }
+    if (ctx.modules.lookupAddressLoose(text)) |addr| return addr;
+    if (ctx.elf.lookupAddress(text)) |off| return ctx.base + off;
+    return null;
+}
+
+fn symbolLabel(ctx: *Ctx, addr: u64, buf: []u8) []const u8 {
+    if (ctx.modules.lookupName(addr)) |hit| {
+        if (hit.offset == 0) return std.fmt.bufPrint(buf, "{s}", .{hit.name}) catch "";
+        return std.fmt.bufPrint(buf, "{s}+0x{x}", .{ hit.name, hit.offset }) catch "";
+    }
+    return "";
+}
+
+fn symbolStart(ctx: *Ctx, addr: u64) ?u64 {
+    if (ctx.modules.lookupName(addr)) |hit| return hit.start;
+    return null;
+}
+
+fn registerValue(r: debugger.Registers, name: []const u8) ?u64 {
+    if (eql(name, "rax")) return r.rax;
+    if (eql(name, "rbx")) return r.rbx;
+    if (eql(name, "rcx")) return r.rcx;
+    if (eql(name, "rdx")) return r.rdx;
+    if (eql(name, "rsi")) return r.rsi;
+    if (eql(name, "rdi")) return r.rdi;
+    if (eql(name, "rbp")) return r.rbp;
+    if (eql(name, "rsp")) return r.rsp;
+    if (eql(name, "rip")) return r.rip;
+    if (eql(name, "r8")) return r.r8;
+    if (eql(name, "r9")) return r.r9;
+    if (eql(name, "r10")) return r.r10;
+    if (eql(name, "r11")) return r.r11;
+    if (eql(name, "r12")) return r.r12;
+    if (eql(name, "r13")) return r.r13;
+    if (eql(name, "r14")) return r.r14;
+    if (eql(name, "r15")) return r.r15;
+    if (eql(name, "eflags") or eql(name, "rflags")) return r.eflags;
+    return null;
+}
+
+fn findPattern(ctx: *Ctx, pat: []const u8, mask: []const u8) ?u64 {
+    if (pat.len == 0) return null;
+    var scanned: usize = 0;
+    const limit: usize = 128 * 1024 * 1024;
+
+    for (ctx.modules.all_ranges.items) |r| {
+        if ((r.perms & 1) == 0) continue;
+        var addr = r.start;
+        while (addr < r.end and scanned < limit) {
+            var chunk: [65536]u8 = undefined;
+            const n = ctx.dbg.readMemory(addr, &chunk) catch break;
+            if (n == 0) break;
+            if (n >= pat.len) {
+                var i: usize = 0;
+                while (i <= n - pat.len) : (i += 1) {
+                    var ok = true;
+                    var j: usize = 0;
+                    while (j < pat.len) : (j += 1) {
+                        if ((chunk[i + j] & mask[j]) != (pat[j] & mask[j])) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) return addr + i;
+                }
+            }
+            scanned += n;
+            if (n < chunk.len) break;
+            const advance = if (n > pat.len - 1) n - (pat.len - 1) else n;
+            addr += advance;
+        }
+        if (scanned >= limit) break;
+    }
+    return null;
+}
+
+fn parsePattern(text: []const u8, out: []u8, mask: []u8) ?usize {
+    var buf: [256]u8 = undefined;
+    var n: usize = 0;
+    for (text) |c| {
+        if (c == ' ' or c == '\t' or c == ',' or c == '-') continue;
+        if (n >= buf.len) return null;
+        buf[n] = c;
+        n += 1;
+    }
+    if (n == 0 or n % 2 != 0) return null;
+    const count = n / 2;
+    if (count > out.len) return null;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const pair = buf[i * 2 .. i * 2 + 2];
+        if (pair[0] == '?' and pair[1] == '?') {
+            out[i] = 0;
+            mask[i] = 0;
+        } else {
+            out[i] = std.fmt.parseInt(u8, pair, 16) catch return null;
+            mask[i] = 0xFF;
+        }
+    }
+    return count;
+}
+
+fn collectCondition(it: anytype, out: []u8) usize {
+    var len: usize = 0;
+    var tok = it.next();
+    while (tok) |t| : (tok = it.next()) {
+        if (len > 0 and len < out.len) {
+            out[len] = ' ';
+            len += 1;
+        }
+        const n = @min(t.len, out.len - len);
+        @memcpy(out[len..][0..n], t[0..n]);
+        len += n;
+    }
+    return len;
+}
+
+fn eql(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn findBase(ctx: *Ctx) ?u64 {
+    if (!ctx.elf.isPie()) return 0;
+    var path_buf: [64]u8 = @splat(0);
+    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/maps", .{ctx.dbg.pid}) catch return null;
+    const maps = debugger.Debugger.readFileAlloc(ctx.allocator, path, 32 * 1024 * 1024) catch return null;
+    defer ctx.allocator.free(maps);
+
+    const target_name = std.fs.path.basename(ctx.path);
+    var lines = std.mem.splitScalar(u8, maps, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        const range = fields.next() orelse continue;
+        _ = fields.next() orelse continue;
+        const offset = fields.next() orelse continue;
+        _ = fields.next() orelse continue;
+        _ = fields.next() orelse continue;
+        const pathname = std.mem.trim(u8, fields.rest(), " \t");
+        if (pathname.len == 0) continue;
+        if (!std.mem.eql(u8, std.fs.path.basename(pathname), target_name)) continue;
+        if (!std.mem.eql(u8, offset, "00000000")) continue;
+        const dash = std.mem.indexOfScalar(u8, range, '-') orelse continue;
+        return std.fmt.parseInt(u64, range[0..dash], 16) catch null;
+    }
+    return null;
+}
+
+fn readExePath(allocator: std.mem.Allocator, pid: linux.pid_t) ![:0]u8 {
+    var pbuf: [64]u8 = @splat(0);
+    const path = std.fmt.bufPrint(pbuf[0..63], "/proc/{d}/exe", .{pid}) catch return error.NameTooLong;
+    pbuf[path.len] = 0;
+    const z: [*:0]const u8 = @ptrCast(&pbuf);
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rc = linux.readlink(z, &buf, buf.len);
+    if (linux.errno(rc) != .SUCCESS or rc == 0) return error.UnknownProcess;
+    return allocator.dupeSentinel(u8, buf[0..rc], 0);
+}
+
+test "batch declarations" {
+    std.testing.refAllDecls(@This());
+}

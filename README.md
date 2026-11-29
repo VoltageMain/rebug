@@ -9,7 +9,7 @@ and parses ELF64 files without external dependencies.
 
 ## Status
 
-Development snapshot (`0.2.0`). Expect rough edges and an evolving interface.
+Development snapshot (`0.3.0`). Expect rough edges and an evolving interface.
 
 ## Features
 
@@ -21,6 +21,7 @@ Development snapshot (`0.2.0`). Expect rough edges and an evolving interface.
 - Step, next, until, finish, continue and counted stepping
 - Async continue with `Ctrl-C` interrupt
 - Call-stack unwinding through `.eh_frame` CFI/FDE
+- DWARF `.debug_line` source locations and a source pane
 - ELF64 symbols from the main binary and all loaded modules (`.dynsym` / `.symtab`)
 - Java/Minecraft JIT symbols from `/tmp/perf-<pid>.map`
 - Memory-map, module, thread, vector (XMM/YMM), patch and console panes
@@ -29,6 +30,8 @@ Development snapshot (`0.2.0`). Expect rough edges and an evolving interface.
 - Byte/pattern search with `??` wildcards
 - ASLR disabled for spawned programs (`personality(ADDR_NO_RANDOMIZE)`)
 - Target output captured in a console pane
+- Batch/script mode (`--batch`, `-ex`, `-x`) for reproducible sessions and CI
+- Restart with breakpoints and watchpoints preserved
 - OSC 52 clipboard copy of an address
 
 ## Build
@@ -66,6 +69,16 @@ rebug --minecraft -p <pid>
 rebug --java -p <pid>
 ```
 
+Batch mode:
+
+```sh
+rebug --batch -ex 'b main' -ex run -ex regs -ex bt /path/to/program
+rebug --batch -x session.rebug /path/to/program
+```
+
+Script files contain one command per line; empty lines and lines starting with
+`#` are ignored.
+
 For JIT method names, the target JVM must expose a perf map at
 `/tmp/perf-<pid>.map` (for example via perf-map-agent). Native modules are
 resolved from `/proc/<pid>/maps` and their ELF dynamic symbols automatically.
@@ -86,6 +99,7 @@ resolved from `/proc/<pid>/maps` and their ELF dynamic symbols automatically.
 | `Tab` | switch disassembly / hex focus |
 | `j` / `k`, arrows | move cursor |
 | `J` / `K`, PageUp/PageDown | page through view |
+| `d` | source pane |
 | `o` | hex / console pane |
 | `m` | modules pane |
 | `t` | threads pane |
@@ -94,6 +108,7 @@ resolved from `/proc/<pid>/maps` and their ELF dynamic symbols automatically.
 | `S` | call stack and annotated raw stack |
 | `M` | memory map pane |
 | `P` | patch history pane |
+| `R` | restart spawned program |
 | `B` | breakpoints and watchpoints pane |
 | `r` | reset view to current instruction |
 | `q` | quit |
@@ -112,6 +127,9 @@ watch <addr> [size] [rw]  add a hardware watchpoint
 unwatch <dr>           remove watchpoint by debug-register index
 bl                     show breakpoints
 x <addr|reg>           open hex view at address
+source | src           show source pane
+where                  print current file:line
+restart                restart and re-apply breakpoints/watchpoints
 patch <addr> <hex>     write bytes and record the original
 revert [n]             revert one patch or all patches
 find <hex|??>          search readable memory for a byte pattern
@@ -143,6 +161,8 @@ src/debugger.zig   ptrace, threads, breakpoints, watchpoints and memory
 src/elf.zig        ELF64 parser, segments, sections, symbols
 src/modules.zig    /proc/pid/maps modules, .dynsym and perf-map symbols
 src/unwind.zig     .eh_frame CIE/FDE parsing and stack unwinding
+src/dwarf.zig      DWARF .debug_line parsing and source locations
+src/batch.zig      headless command/script runner
 src/disasm.zig     x86-64 instruction decoder and Intel-syntax formatter
 ```
 
@@ -150,9 +170,9 @@ src/disasm.zig     x86-64 instruction decoder and Intel-syntax formatter
 
 - x86-64 Linux only
 - Software breakpoints and x86 debug-register watchpoints only
-- No DWARF source-level stepping or source pane yet
+- DWARF source pane is read-only; no source-level stepping yet
 - Follow-fork memory access is not implemented
-- No core-dump loading or batch mode yet
+- No core-dump loading yet
 - Inferior stdin is connected to `/dev/null`
 
 ## License

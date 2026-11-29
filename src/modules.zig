@@ -1,6 +1,7 @@
 const std = @import("std");
 const elfmod = @import("elf.zig");
 const debugger = @import("debugger.zig");
+const dwarf = @import("dwarf.zig");
 
 pub const MapRange = struct {
     start: u64,
@@ -23,6 +24,8 @@ pub const Loaded = struct {
     base: u64,
     data: ?[]u8,
     elf: ?elfmod.Elf,
+    lines: ?dwarf.LineTable = null,
+    lines_tried: bool = false,
 };
 
 pub const PerfSymbol = struct {
@@ -54,6 +57,7 @@ pub const Modules = struct {
 
     pub fn deinit(self: *Modules) void {
         for (self.files.items) |*f| {
+            if (f.lines) |*lt| lt.deinit();
             if (f.elf) |*e| e.deinit(self.allocator);
             if (f.data) |d| self.allocator.free(d);
             self.allocator.free(f.path);
@@ -75,6 +79,7 @@ pub const Modules = struct {
 
     fn clear(self: *Modules) void {
         for (self.files.items) |*f| {
+            if (f.lines) |*lt| lt.deinit();
             if (f.elf) |*e| e.deinit(self.allocator);
             if (f.data) |d| self.allocator.free(d);
             self.allocator.free(f.path);
@@ -267,6 +272,18 @@ pub const Modules = struct {
             if (addr < r.start or addr >= r.end) continue;
             return &self.files.items[r.file];
         }
+        return null;
+    }
+
+    pub fn location(self: *Modules, addr: u64) ?dwarf.Location {
+        const f = self.fileForAddr(addr) orelse return null;
+        if (!f.lines_tried) {
+            f.lines_tried = true;
+            if (f.elf) |e| {
+                f.lines = dwarf.parse(self.allocator, e) catch null;
+            }
+        }
+        if (f.lines) |*lt| return lt.lookup(addr - f.base);
         return null;
     }
 

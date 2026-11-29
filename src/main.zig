@@ -2,8 +2,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const App = @import("app.zig").App;
+const batch = @import("batch.zig");
+const debugger = @import("debugger.zig");
 
-const version = "0.2.0";
+const version = "0.3.0";
 
 pub fn main(init: std.process.Init.Minimal) !void {
     if (builtin.cpu.arch != .x86_64) @compileError("rebug currently supports x86_64 Linux only");
@@ -20,7 +22,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var attach_pid: ?linux.pid_t = null;
     var java_mode = false;
     var minecraft = false;
+    var batch_mode = false;
     var target_index: ?usize = null;
+
+    var commands = std.ArrayList([]const u8).empty;
+    defer commands.deinit(allocator);
+    var script_buffers = std.ArrayList([]u8).empty;
+    defer {
+        for (script_buffers.items) |b| allocator.free(b);
+        script_buffers.deinit(allocator);
+    }
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -32,6 +43,41 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--version")) {
             std.debug.print("rebug {s}\n", .{version});
             return;
+        }
+        if (std.mem.eql(u8, arg, "--batch")) {
+            batch_mode = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-ex") or std.mem.eql(u8, arg, "--ex")) {
+            i += 1;
+            if (i >= args.len) {
+                std.debug.print("rebug: missing -ex command\n", .{});
+                return;
+            }
+            try commands.append(allocator, std.mem.span(args[i]));
+            batch_mode = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-x") or std.mem.eql(u8, arg, "--script")) {
+            i += 1;
+            if (i >= args.len) {
+                std.debug.print("rebug: missing script path\n", .{});
+                return;
+            }
+            const script_path = std.mem.span(args[i]);
+            const data = debugger.Debugger.readFileAlloc(allocator, script_path, 16 * 1024 * 1024) catch {
+                std.debug.print("rebug: cannot read script: {s}\n", .{script_path});
+                return;
+            };
+            try script_buffers.append(allocator, data);
+            var lines = std.mem.splitScalar(u8, data, '\n');
+            while (lines.next()) |line| {
+                const trimmed = std.mem.trim(u8, line, " \t\r");
+                if (trimmed.len == 0 or trimmed[0] == '#') continue;
+                try commands.append(allocator, trimmed);
+            }
+            batch_mode = true;
+            continue;
         }
         if (std.mem.eql(u8, arg, "--java")) {
             java_mode = true;
@@ -91,6 +137,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
         for (args[ti + 1 ..]) |arg| try argv_list.append(allocator, arg);
         try argv_list.append(allocator, null);
         argv = @ptrCast(argv_list.items.ptr);
+    }
+
+    if (batch_mode) {
+        const code = batch.run(allocator, resolved, attach_pid, argv, envp, commands.items) catch |err| {
+            std.debug.print("rebug: batch error: {s}\n", .{@errorName(err)});
+            if (resolved) |r| allocator.free(r);
+            return err;
+        };
+        if (resolved) |r| allocator.free(r);
+        if (code != 0) return error.BatchFailed;
+        return;
     }
 
     var app = App.init(

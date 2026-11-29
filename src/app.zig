@@ -23,6 +23,7 @@ const BottomMode = enum {
     maps,
     vectors,
     patches,
+    source,
 };
 
 const Patch = struct {
@@ -41,6 +42,9 @@ pub const App = struct {
     target: [:0]const u8,
     base: u64 = 0,
     entry: u64 = 0,
+    attached: bool = false,
+    spawn_argv: [*:null]const ?[*:0]const u8 = undefined,
+    spawn_envp: [*:null]const ?[*:0]const u8 = undefined,
 
     focus: Focus = .disasm,
     cursor: u64 = 0,
@@ -139,6 +143,9 @@ pub const App = struct {
             .elf_data = data,
             .elf = elf,
             .target = path,
+            .attached = attached,
+            .spawn_argv = argv,
+            .spawn_envp = envp,
             .modules = modulesmod.Modules.init(allocator),
             .java_mode = java_mode,
             .minecraft = minecraft,
@@ -275,6 +282,7 @@ pub const App = struct {
                 'x' => self.startCommand("x "),
                 'r' => self.resetView(),
                 'y' => self.copyToClipboard(self.cursor),
+                'R' => self.restart() catch |err| self.setStatusFmt("restart failed: {s}", .{@errorName(err)}),
                 'o' => self.bottom = if (self.bottom == .console) .hex else .console,
                 'm' => self.bottom = if (self.bottom == .modules) .hex else .modules,
                 't' => self.bottom = if (self.bottom == .threads) .hex else .threads,
@@ -283,6 +291,7 @@ pub const App = struct {
                 'S' => self.bottom = if (self.bottom == .stack) .hex else .stack,
                 'M' => self.bottom = if (self.bottom == .maps) .hex else .maps,
                 'P' => self.bottom = if (self.bottom == .patches) .hex else .patches,
+                'd' => self.bottom = if (self.bottom == .source) .hex else .source,
                 'V' => self.bottom = if (self.bottom == .vectors) .hex else .vectors,
                 'j' => self.moveDown(),
                 'k' => self.moveUp(),
@@ -511,6 +520,90 @@ pub const App = struct {
         }
         const reason = try self.dbg.step();
         self.afterStop(reason);
+    }
+
+    fn restart(self: *App) !void {
+        if (self.attached) {
+            self.setStatus("cannot restart an attached process");
+            return;
+        }
+
+        const SavedBp = struct { addr: u64, enabled: bool, cond: ?[]u8 };
+        var saved = std.ArrayList(SavedBp).empty;
+        defer {
+            for (saved.items) |bp| if (bp.cond) |c| self.allocator.free(c);
+            saved.deinit(self.allocator);
+        }
+        for (self.dbg.breakpoints.items) |bp| {
+            const cond = if (bp.cond) |c| try self.allocator.dupe(u8, c) else null;
+            try saved.append(self.allocator, .{ .addr = bp.addr, .enabled = bp.enabled, .cond = cond });
+        }
+
+        const SavedWatch = struct { addr: u64, size: u8, kind: debugger.WatchKind };
+        var saved_watch: [4]SavedWatch = undefined;
+        var saved_watch_count: usize = 0;
+        for (self.dbg.watchpoints.items) |wp| {
+            if (saved_watch_count >= saved_watch.len) break;
+            saved_watch[saved_watch_count] = .{ .addr = wp.addr, .size = wp.size, .kind = wp.kind };
+            saved_watch_count += 1;
+        }
+
+        self.dbg.kill();
+        self.dbg.deinit(self.allocator);
+        self.dbg = debugger.Debugger.init(self.allocator);
+
+        if (self.out_fd >= 0) {
+            _ = linux.close(self.out_fd);
+            self.out_fd = -1;
+        }
+        self.console_len = 0;
+
+        var pipe_fds = [2]linux.fd_t{ -1, -1 };
+        if (linux.errno(linux.pipe(&pipe_fds)) == .SUCCESS) {
+            const fl = linux.fcntl(pipe_fds[0], linux.F.GETFL, 0);
+            if (linux.errno(fl) == .SUCCESS) {
+                const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
+                _ = linux.fcntl(pipe_fds[0], linux.F.SETFL, fl | nonblock);
+            }
+        }
+        errdefer {
+            if (pipe_fds[0] >= 0) _ = linux.close(pipe_fds[0]);
+            if (pipe_fds[1] >= 0) _ = linux.close(pipe_fds[1]);
+        }
+
+        try self.dbg.spawn(self.target.ptr, self.spawn_argv, self.spawn_envp, pipe_fds[1]);
+        if (pipe_fds[1] >= 0) {
+            _ = linux.close(pipe_fds[1]);
+            pipe_fds[1] = -1;
+        }
+        self.out_fd = pipe_fds[0];
+
+        self.base = self.findBase() orelse 0;
+        self.entry = self.base + self.elf.entry;
+        try self.runToEntry();
+        self.modules.refresh(self.dbg.pid) catch {};
+
+        for (saved.items) |bp| {
+            _ = self.dbg.toggleBreakpoint(self.allocator, bp.addr) catch continue;
+            if (bp.cond) |c| _ = self.dbg.setBreakpointCondition(self.allocator, bp.addr, c) catch {};
+            if (!bp.enabled) {
+                for (self.dbg.breakpoints.items, 0..) |cur, idx| {
+                    if (cur.addr == bp.addr) {
+                        self.dbg.setBreakpointEnabled(idx, false) catch {};
+                        break;
+                    }
+                }
+            }
+        }
+
+        for (saved_watch[0..saved_watch_count]) |wp| {
+            _ = self.dbg.addWatchpoint(self.allocator, wp.addr, wp.size, wp.kind) catch {};
+        }
+
+        self.cursor = if (self.dbg.state == .stopped) self.dbg.regs.rip else self.entry;
+        self.hex_addr = self.cursor & ~@as(u64, 0xF);
+        self.bottom = .hex;
+        self.setStatusFmt("restarted pid {d}", .{self.dbg.pid});
     }
 
     fn doUntilCursor(self: *App) !void {
@@ -835,6 +928,18 @@ pub const App = struct {
             self.bottom = .threads;
             return;
         }
+        if (std.mem.eql(u8, name, "source") or std.mem.eql(u8, name, "src")) {
+            self.bottom = .source;
+            return;
+        }
+        if (std.mem.eql(u8, name, "where")) {
+            if (self.modules.location(self.dbg.regs.rip)) |loc| {
+                self.setStatusFmt("{s}:{d}", .{ loc.path, loc.line });
+            } else {
+                self.setStatus("no source info");
+            }
+            return;
+        }
         if (std.mem.eql(u8, name, "copy") or std.mem.eql(u8, name, "y")) {
             const arg = it.next();
             const addr = if (arg) |a| self.parseAddress(a) orelse {
@@ -891,6 +996,10 @@ pub const App = struct {
             self.modules.refresh(self.dbg.pid) catch {};
             self.bottom = .java;
             self.setStatusFmt("{d} JIT methods", .{self.modules.perf_symbols.items.len});
+            return;
+        }
+        if (std.mem.eql(u8, name, "restart") or std.mem.eql(u8, name, "rerun")) {
+            self.restart() catch |err| self.setStatusFmt("restart failed: {s}", .{@errorName(err)});
             return;
         }
         if (std.mem.eql(u8, name, "reload") or std.mem.eql(u8, name, "refresh")) {
@@ -1258,6 +1367,7 @@ pub const App = struct {
             .maps => self.drawMaps(l),
             .vectors => self.drawVectors(l),
             .patches => self.drawPatches(l),
+            .source => self.drawSource(l),
         }
         self.drawStatus(l);
         self.drawHelp(l);
@@ -2192,6 +2302,102 @@ pub const App = struct {
             s.raw(line[0..@min(line.len, inner_w)]);
             s.reset();
             row += 1;
+        }
+    }
+
+    fn readSourceFile(self: *App, path: []const u8) ?[]u8 {
+        if (debugger.Debugger.readFileAlloc(self.allocator, path, 8 * 1024 * 1024)) |d| {
+            return d;
+        } else |_| {}
+
+        if (path.len > 0 and path[0] == '/') return null;
+
+        if (self.modules.fileForAddr(self.dbg.regs.rip)) |file| {
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            if (std.fs.path.dirname(file.path)) |dir| {
+                const joined = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, path }) catch return null;
+                if (debugger.Debugger.readFileAlloc(self.allocator, joined, 8 * 1024 * 1024)) |d| {
+                    return d;
+                } else |_| {}
+            }
+        }
+
+        return null;
+    }
+
+    fn drawSource(self: *App, l: Layout) void {
+        const s = &self.screen;
+        s.fg(term.Color.gray);
+        s.box(l.bottom_y, 0, l.width, l.bottom_h);
+        s.fg(term.Color.bright_white);
+        s.raw(" Source ");
+        s.reset();
+
+        const inner_w: usize = if (l.width > 2) l.width - 2 else 0;
+        const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
+        if (inner_w == 0 or inner_h == 0) return;
+
+        const loc = self.modules.location(self.dbg.regs.rip) orelse {
+            s.moveTo(l.bottom_y + 1, 1);
+            s.fg(term.Color.dim);
+            s.raw("no source info");
+            s.reset();
+            return;
+        };
+
+        var header_buf: [512]u8 = undefined;
+        const header = std.fmt.bufPrint(&header_buf, "{s}:{d}", .{ loc.path, loc.line }) catch loc.path;
+        s.moveTo(l.bottom_y + 1, 1);
+        s.fg(term.Color.bright_cyan);
+        s.raw(header[0..@min(header.len, inner_w)]);
+        s.raw("  ");
+        s.reset();
+
+        if (inner_h <= 1) return;
+
+        const data = self.readSourceFile(loc.path) orelse {
+            s.moveTo(l.bottom_y + 2, 1);
+            s.fg(term.Color.dim);
+            s.raw("source file not found");
+            s.reset();
+            return;
+        };
+        defer self.allocator.free(data);
+
+        const visible = inner_h - 1;
+        const target: usize = if (loc.line == 0) 1 else loc.line;
+        const half = visible / 2;
+        const start_line: usize = if (target > half) target - half else 1;
+
+        var line_no: usize = 1;
+        var off: usize = 0;
+        while (line_no < start_line and off < data.len) : (line_no += 1) {
+            const nl = std.mem.indexOfScalarPos(u8, data, off, '\n') orelse {
+                off = data.len;
+                break;
+            };
+            off = nl + 1;
+        }
+
+        var row: usize = 0;
+        while (row < visible and off <= data.len) : (row += 1) {
+            const nl = std.mem.indexOfScalarPos(u8, data, off, '\n');
+            const end = nl orelse data.len;
+            var text = data[off..end];
+            if (text.len > 0 and text[text.len - 1] == '\r') text = text[0 .. text.len - 1];
+
+            s.moveTo(l.bottom_y + 2 + @as(u16, @intCast(row)), 1);
+            if (line_no == target) s.bg(term.Color.bg_cursor);
+            s.fg(if (line_no == target) term.Color.bright_white else term.Color.dim);
+            s.print("{d: >5} ", .{line_no});
+            s.fg(term.Color.bright_white);
+            const avail = if (inner_w > 6) inner_w - 6 else 0;
+            s.raw(text[0..@min(text.len, avail)]);
+            s.reset();
+
+            line_no += 1;
+            if (nl == null) break;
+            off = nl.? + 1;
         }
     }
 
