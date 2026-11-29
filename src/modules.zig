@@ -1,0 +1,279 @@
+const std = @import("std");
+const elfmod = @import("elf.zig");
+const debugger = @import("debugger.zig");
+
+pub const Range = struct {
+    start: u64,
+    end: u64,
+    offset: u64,
+    perms: u8,
+    file: usize,
+};
+
+pub const Loaded = struct {
+    path: []u8,
+    base: u64,
+    data: ?[]u8,
+    elf: ?elfmod.Elf,
+};
+
+pub const PerfSymbol = struct {
+    start: u64,
+    size: u64,
+    name: []const u8,
+};
+
+pub const Hit = struct {
+    name: []const u8,
+    offset: u64,
+    module: []const u8,
+    start: u64,
+};
+
+pub const Modules = struct {
+    allocator: std.mem.Allocator,
+    files: std.ArrayList(Loaded) = .empty,
+    ranges: std.ArrayList(Range) = .empty,
+    perf_symbols: std.ArrayList(PerfSymbol) = .empty,
+    perf_data: []u8 = &.{},
+    perf_loaded: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator) Modules {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *Modules) void {
+        for (self.files.items) |*f| {
+            if (f.elf) |*e| e.deinit(self.allocator);
+            if (f.data) |d| self.allocator.free(d);
+            self.allocator.free(f.path);
+        }
+        self.files.deinit(self.allocator);
+        self.ranges.deinit(self.allocator);
+        self.perf_symbols.deinit(self.allocator);
+        if (self.perf_data.len > 0) self.allocator.free(self.perf_data);
+        self.* = undefined;
+    }
+
+    pub fn refresh(self: *Modules, pid: i32) !void {
+        self.clear();
+        try self.loadMaps(pid);
+        self.loadPerf(pid);
+    }
+
+    fn clear(self: *Modules) void {
+        for (self.files.items) |*f| {
+            if (f.elf) |*e| e.deinit(self.allocator);
+            if (f.data) |d| self.allocator.free(d);
+            self.allocator.free(f.path);
+        }
+        self.files.clearRetainingCapacity();
+        self.ranges.clearRetainingCapacity();
+        self.perf_symbols.clearRetainingCapacity();
+        if (self.perf_data.len > 0) {
+            self.allocator.free(self.perf_data);
+            self.perf_data = &.{};
+        }
+        self.perf_loaded = false;
+    }
+
+    fn loadMaps(self: *Modules, pid: i32) !void {
+        var path_buf: [64]u8 = @splat(0);
+        const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/maps", .{pid}) catch return error.NameTooLong;
+        const maps = try debugger.Debugger.readFileAlloc(self.allocator, path, 32 * 1024 * 1024);
+        defer self.allocator.free(maps);
+
+        var lines = std.mem.splitScalar(u8, maps, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            var fields = std.mem.tokenizeAny(u8, line, " \t");
+            const range = fields.next() orelse continue;
+            const perms_s = fields.next() orelse continue;
+            const offset_s = fields.next() orelse continue;
+            _ = fields.next() orelse continue;
+            _ = fields.next() orelse continue;
+            var pathname = std.mem.trim(u8, fields.rest(), " \t");
+            if (pathname.len == 0) continue;
+            if (std.mem.endsWith(u8, pathname, " (deleted)")) {
+                pathname = std.mem.trimEnd(u8, pathname[0 .. pathname.len - " (deleted)".len], " \t");
+            }
+            if (pathname.len == 0 or pathname[0] != '/') continue;
+
+            const dash = std.mem.indexOfScalar(u8, range, '-') orelse continue;
+            const start = std.fmt.parseInt(u64, range[0..dash], 16) catch continue;
+            const end = std.fmt.parseInt(u64, range[dash + 1 ..], 16) catch continue;
+            const offset = std.fmt.parseInt(u64, offset_s, 16) catch continue;
+
+            var perms: u8 = 0;
+            if (perms_s.len >= 3) {
+                if (perms_s[0] == 'r') perms |= 1;
+                if (perms_s[1] == 'w') perms |= 2;
+                if (perms_s[2] == 'x') perms |= 4;
+            }
+
+            const file_index = self.findOrLoadFile(pathname, start - offset) catch continue;
+            try self.ranges.append(self.allocator, .{
+                .start = start,
+                .end = end,
+                .offset = offset,
+                .perms = perms,
+                .file = file_index,
+            });
+        }
+    }
+
+    fn findOrLoadFile(self: *Modules, path: []const u8, base: u64) !usize {
+        for (self.files.items, 0..) |f, i| {
+            if (std.mem.eql(u8, f.path, path)) return i;
+        }
+
+        const path_copy = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(path_copy);
+
+        const data = debugger.Debugger.readFileAlloc(self.allocator, path, 512 * 1024 * 1024) catch {
+            try self.files.append(self.allocator, .{
+                .path = path_copy,
+                .base = base,
+                .data = null,
+                .elf = null,
+            });
+            return self.files.items.len - 1;
+        };
+        errdefer self.allocator.free(data);
+
+        const parsed = elfmod.Elf.init(self.allocator, data) catch {
+            self.allocator.free(data);
+            try self.files.append(self.allocator, .{
+                .path = path_copy,
+                .base = base,
+                .data = null,
+                .elf = null,
+            });
+            return self.files.items.len - 1;
+        };
+
+        try self.files.append(self.allocator, .{
+            .path = path_copy,
+            .base = base,
+            .data = data,
+            .elf = parsed,
+        });
+        return self.files.items.len - 1;
+    }
+
+    fn loadPerf(self: *Modules, pid: i32) void {
+        var path_buf: [64]u8 = @splat(0);
+        const path = std.fmt.bufPrint(&path_buf, "/tmp/perf-{d}.map", .{pid}) catch return;
+        const data = debugger.Debugger.readFileAlloc(self.allocator, path, 64 * 1024 * 1024) catch return;
+        self.perf_data = data;
+        parsePerf(self.allocator, data, &self.perf_symbols) catch {};
+        self.perf_loaded = self.perf_symbols.items.len > 0;
+    }
+
+    pub fn lookupName(self: *Modules, addr: u64) ?Hit {
+        if (self.lookupPerfName(addr)) |hit| return hit;
+        for (self.ranges.items) |r| {
+            if (addr < r.start or addr >= r.end) continue;
+            const f = &self.files.items[r.file];
+            const elf = if (f.elf) |*e| e else continue;
+            const rel = addr - f.base;
+            const sym = elf.lookupName(rel) orelse continue;
+            return .{
+                .name = sym.name,
+                .offset = rel - sym.value,
+                .module = f.path,
+                .start = f.base + sym.value,
+            };
+        }
+        return null;
+    }
+
+    fn lookupPerfName(self: *Modules, addr: u64) ?Hit {
+        if (self.perf_symbols.items.len == 0) return null;
+        var lo: usize = 0;
+        var hi: usize = self.perf_symbols.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.perf_symbols.items[mid].start <= addr) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo == 0) return null;
+        const sym = self.perf_symbols.items[lo - 1];
+        if (sym.size != 0 and addr >= sym.start + sym.size) return null;
+        return .{
+            .name = sym.name,
+            .offset = addr - sym.start,
+            .module = "[jit]",
+            .start = sym.start,
+        };
+    }
+
+    pub fn lookupAddress(self: *Modules, name: []const u8) ?u64 {
+        for (self.perf_symbols.items) |sym| {
+            if (std.mem.eql(u8, sym.name, name)) return sym.start;
+        }
+        for (self.files.items) |f| {
+            const elf = if (f.elf) |*e| e else continue;
+            if (elf.lookupAddress(name)) |value| return f.base + value;
+        }
+        return null;
+    }
+
+    pub fn lookupAddressLoose(self: *Modules, name: []const u8) ?u64 {
+        if (self.lookupAddress(name)) |addr| return addr;
+        for (self.perf_symbols.items) |sym| {
+            if (std.mem.endsWith(u8, sym.name, name)) return sym.start;
+        }
+        for (self.files.items) |f| {
+            const elf = if (f.elf) |*e| e else continue;
+            for (elf.symbols) |sym| {
+                if (std.mem.endsWith(u8, sym.name, name)) return f.base + sym.value;
+            }
+        }
+        return null;
+    }
+
+    pub fn fileCount(self: *Modules) usize {
+        return self.files.items.len;
+    }
+};
+
+fn parsePerf(allocator: std.mem.Allocator, data: []const u8, out: *std.ArrayList(PerfSymbol)) !void {
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const sp1 = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+        const rest = line[sp1 + 1 ..];
+        const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
+        const start_s = line[0..sp1];
+        const size_s = rest[0..sp2];
+        const name = std.mem.trim(u8, rest[sp2 + 1 ..], " \t\r");
+        if (name.len == 0) continue;
+        const start = std.fmt.parseInt(u64, start_s, 16) catch continue;
+        const size = std.fmt.parseInt(u64, size_s, 16) catch continue;
+        try out.append(allocator, .{ .start = start, .size = size, .name = name });
+    }
+    std.mem.sort(PerfSymbol, out.items, {}, perfLessThan);
+}
+
+fn perfLessThan(_: void, a: PerfSymbol, b: PerfSymbol) bool {
+    return a.start < b.start;
+}
+
+test "parse perf map" {
+    const data = "7f00 10 Lfoo;bar()V\n7f10 20 jit_method\n";
+    var list = std.ArrayList(PerfSymbol).empty;
+    defer list.deinit(std.testing.allocator);
+    try parsePerf(std.testing.allocator, data, &list);
+    try std.testing.expectEqual(@as(usize, 2), list.items.len);
+    try std.testing.expectEqual(@as(u64, 0x7f00), list.items[0].start);
+    try std.testing.expectEqualStrings("Lfoo;bar()V", list.items[0].name);
+    try std.testing.expectEqual(@as(u64, 0x7f10), list.items[1].start);
+}
+
+test "modules declarations" {
+    std.testing.refAllDecls(Modules);
+}
