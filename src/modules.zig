@@ -2,6 +2,14 @@ const std = @import("std");
 const elfmod = @import("elf.zig");
 const debugger = @import("debugger.zig");
 
+pub const MapRange = struct {
+    start: u64,
+    end: u64,
+    offset: u64,
+    perms: u8,
+    path: []const u8,
+};
+
 pub const Range = struct {
     start: u64,
     end: u64,
@@ -34,6 +42,8 @@ pub const Modules = struct {
     allocator: std.mem.Allocator,
     files: std.ArrayList(Loaded) = .empty,
     ranges: std.ArrayList(Range) = .empty,
+    all_ranges: std.ArrayList(MapRange) = .empty,
+    maps_data: []u8 = &.{},
     perf_symbols: std.ArrayList(PerfSymbol) = .empty,
     perf_data: []u8 = &.{},
     perf_loaded: bool = false,
@@ -50,6 +60,8 @@ pub const Modules = struct {
         }
         self.files.deinit(self.allocator);
         self.ranges.deinit(self.allocator);
+        self.all_ranges.deinit(self.allocator);
+        if (self.maps_data.len > 0) self.allocator.free(self.maps_data);
         self.perf_symbols.deinit(self.allocator);
         if (self.perf_data.len > 0) self.allocator.free(self.perf_data);
         self.* = undefined;
@@ -69,6 +81,11 @@ pub const Modules = struct {
         }
         self.files.clearRetainingCapacity();
         self.ranges.clearRetainingCapacity();
+        self.all_ranges.clearRetainingCapacity();
+        if (self.maps_data.len > 0) {
+            self.allocator.free(self.maps_data);
+            self.maps_data = &.{};
+        }
         self.perf_symbols.clearRetainingCapacity();
         if (self.perf_data.len > 0) {
             self.allocator.free(self.perf_data);
@@ -81,9 +98,10 @@ pub const Modules = struct {
         var path_buf: [64]u8 = @splat(0);
         const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/maps", .{pid}) catch return error.NameTooLong;
         const maps = try debugger.Debugger.readFileAlloc(self.allocator, path, 32 * 1024 * 1024);
-        defer self.allocator.free(maps);
+        self.maps_data = maps;
+        const maps_slice = self.maps_data;
 
-        var lines = std.mem.splitScalar(u8, maps, '\n');
+        var lines = std.mem.splitScalar(u8, maps_slice, '\n');
         while (lines.next()) |line| {
             if (line.len == 0) continue;
             var fields = std.mem.tokenizeAny(u8, line, " \t");
@@ -93,11 +111,9 @@ pub const Modules = struct {
             _ = fields.next() orelse continue;
             _ = fields.next() orelse continue;
             var pathname = std.mem.trim(u8, fields.rest(), " \t");
-            if (pathname.len == 0) continue;
             if (std.mem.endsWith(u8, pathname, " (deleted)")) {
                 pathname = std.mem.trimEnd(u8, pathname[0 .. pathname.len - " (deleted)".len], " \t");
             }
-            if (pathname.len == 0 or pathname[0] != '/') continue;
 
             const dash = std.mem.indexOfScalar(u8, range, '-') orelse continue;
             const start = std.fmt.parseInt(u64, range[0..dash], 16) catch continue;
@@ -110,6 +126,16 @@ pub const Modules = struct {
                 if (perms_s[1] == 'w') perms |= 2;
                 if (perms_s[2] == 'x') perms |= 4;
             }
+
+            try self.all_ranges.append(self.allocator, .{
+                .start = start,
+                .end = end,
+                .offset = offset,
+                .perms = perms,
+                .path = pathname,
+            });
+
+            if (pathname.len == 0 or pathname[0] != '/') continue;
 
             const file_index = self.findOrLoadFile(pathname, start - offset) catch continue;
             try self.ranges.append(self.allocator, .{
@@ -232,6 +258,14 @@ pub const Modules = struct {
             for (elf.symbols) |sym| {
                 if (std.mem.endsWith(u8, sym.name, name)) return f.base + sym.value;
             }
+        }
+        return null;
+    }
+
+    pub fn fileForAddr(self: *Modules, addr: u64) ?*Loaded {
+        for (self.ranges.items) |r| {
+            if (addr < r.start or addr >= r.end) continue;
+            return &self.files.items[r.file];
         }
         return null;
     }

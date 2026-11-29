@@ -37,11 +37,31 @@ pub const Registers = extern struct {
     gs: u64,
 };
 
+pub const FpRegs = extern struct {
+    cwd: u16,
+    swd: u16,
+    ftw: u16,
+    fop: u16,
+    rip: u64,
+    rdp: u64,
+    mxcsr: u32,
+    mxcr_mask: u32,
+    st_space: [32]u32,
+    xmm_space: [64]u32,
+    padding: [24]u32,
+};
+
+pub const Iovec = extern struct {
+    base: ?[*]u8,
+    len: usize,
+};
+
 pub const Breakpoint = struct {
     addr: u64,
     original: u8,
     enabled: bool,
     hits: u64 = 0,
+    cond: ?[]u8 = null,
 };
 
 pub const WatchKind = enum {
@@ -73,6 +93,7 @@ pub const ThreadState = enum {
 pub const Thread = struct {
     tid: linux.pid_t,
     regs: Registers = undefined,
+    fp: FpRegs = std.mem.zeroes(FpRegs),
     state: ThreadState = .stopped,
     stop_signal: u8 = 0,
     event: u16 = 0,
@@ -107,6 +128,7 @@ pub const Debugger = struct {
     pid: linux.pid_t = -1,
     tid: linux.pid_t = -1,
     regs: Registers = undefined,
+    fp: FpRegs = std.mem.zeroes(FpRegs),
     state: State = .stopped,
     stop_signal: u8 = 0,
     exit_code: u8 = 0,
@@ -129,6 +151,9 @@ pub const Debugger = struct {
 
     pub fn deinit(self: *Debugger, allocator: std.mem.Allocator) void {
         self.detach();
+        for (self.breakpoints.items) |bp| {
+            if (bp.cond) |c| allocator.free(c);
+        }
         self.breakpoints.deinit(allocator);
         self.watchpoints.deinit(allocator);
         self.threads.deinit(allocator);
@@ -269,7 +294,7 @@ pub const Debugger = struct {
 
     fn ensureThread(self: *Debugger, tid: linux.pid_t) !*Thread {
         if (self.findThread(tid)) |t| return t;
-        try self.threads.append(self.allocator, .{ .tid = tid });
+        try self.threads.append(self.allocator, .{ .tid = tid, .fp = std.mem.zeroes(FpRegs) });
         return &self.threads.items[self.threads.items.len - 1];
     }
 
@@ -277,6 +302,7 @@ pub const Debugger = struct {
         const t = self.findThread(tid) orelse return;
         self.tid = tid;
         self.regs = t.regs;
+        self.fp = t.fp;
         self.pending_hit = t.pending_hit;
         self.stepping = t.stepping;
         self.stop_signal = t.stop_signal;
@@ -339,7 +365,16 @@ pub const Debugger = struct {
             t.event = @intCast(status >> 16);
             const rc = linux.ptrace(linux.PTRACE.GETREGS, tid, 0, @intFromPtr(&t.regs), 0);
             if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
+            const frc = linux.ptrace(linux.PTRACE.GETFPREGS, tid, 0, @intFromPtr(&t.fp), 0);
+            if (linux.errno(frc) != .SUCCESS) t.fp = std.mem.zeroes(FpRegs);
         }
+    }
+
+    pub fn readXstate(self: *Debugger, out: []u8) !void {
+        var iov = Iovec{ .base = out.ptr, .len = out.len };
+        const rc = linux.ptrace(linux.PTRACE.GETREGSET, self.tid, 0x202, @intFromPtr(&iov), 0);
+        if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
+        if (iov.len < 832) return Error.PtraceFailed;
     }
 
     fn markRunning(self: *Debugger, tid: linux.pid_t) void {
@@ -437,7 +472,25 @@ pub const Debugger = struct {
         self.loadThread(tid);
         try self.stopAllExcept(tid);
         self.loadThread(tid);
-        self.last_reason = try self.handleStopFor(tid);
+        const reason = try self.handleStopFor(tid);
+
+        if (reason == .breakpoint) {
+            const addr = reason.breakpoint;
+            if (self.findBreakpoint(addr)) |bp| {
+                if (bp.cond) |cond| {
+                    const tt = self.findThread(tid);
+                    if (tt != null and !evalCondition(tt.?.regs, cond)) {
+                        try self.skipPendingAll();
+                        try self.resumeAll(0);
+                        self.state = .running;
+                        self.last_reason = .none;
+                        return .running;
+                    }
+                }
+            }
+        }
+
+        self.last_reason = reason;
         self.state = .stopped;
         return .done;
     }
@@ -481,21 +534,22 @@ pub const Debugger = struct {
         for (self.threads.items) |*t| {
             if (t.pending_hit == null or t.state != .stopped) continue;
             const addr = t.pending_hit.?;
+            const tid = t.tid;
             if (n < addrs.len) {
                 addrs[n] = addr;
                 n += 1;
             }
 
             t.stepping = true;
-            const rc = linux.ptrace(linux.PTRACE.SINGLESTEP, t.tid, 0, 0, 0);
+            const rc = linux.ptrace(linux.PTRACE.SINGLESTEP, tid, 0, 0, 0);
             if (linux.errno(rc) != .SUCCESS) continue;
 
             var status: u32 = 0;
-            const wr = linux.waitpid(t.tid, @ptrCast(&status), WALL);
+            const wr = linux.waitpid(tid, @ptrCast(&status), WALL);
             if (linux.errno(wr) != .SUCCESS) continue;
-            try self.collectStop(t.tid, status);
+            try self.collectStop(tid, status);
 
-            const tt = self.findThread(t.tid) orelse continue;
+            const tt = self.findThread(tid) orelse continue;
             tt.stepping = false;
             tt.pending_hit = null;
         }
@@ -521,23 +575,24 @@ pub const Debugger = struct {
 
     pub fn step(self: *Debugger) !StopReason {
         if (self.state != .stopped) return .none;
-        const t = self.findThread(self.tid) orelse return .none;
+        const tid = self.tid;
+        const t = self.findThread(tid) orelse return .none;
         if (t.state != .stopped) return .none;
 
         const had_pending = t.pending_hit;
         t.stepping = true;
 
-        const rc = linux.ptrace(linux.PTRACE.SINGLESTEP, t.tid, 0, 0, 0);
+        const rc = linux.ptrace(linux.PTRACE.SINGLESTEP, tid, 0, 0, 0);
         if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
 
         var status: u32 = 0;
-        const wr = linux.waitpid(t.tid, @ptrCast(&status), WALL);
+        const wr = linux.waitpid(tid, @ptrCast(&status), WALL);
         if (linux.errno(wr) != .SUCCESS) return Error.WaitFailed;
-        try self.collectStop(t.tid, status);
+        try self.collectStop(tid, status);
 
-        const tt = self.findThread(t.tid) orelse return .none;
+        const tt = self.findThread(tid) orelse return .none;
         if (tt.state == .exited) {
-            self.state = if (t.tid == self.pid) .exited else self.state;
+            self.state = if (tid == self.pid) .exited else self.state;
             self.last_reason = .{ .exited = self.exit_code };
             return self.last_reason;
         }
@@ -692,10 +747,21 @@ pub const Debugger = struct {
         for (self.breakpoints.items, 0..) |bp, i| {
             if (bp.addr == addr) {
                 if (bp.enabled) try self.writeByte(addr, bp.original);
+                if (bp.cond) |c| self.allocator.free(c);
                 _ = self.breakpoints.orderedRemove(i);
                 return;
             }
         }
+    }
+
+    pub fn setBreakpointCondition(self: *Debugger, allocator: std.mem.Allocator, addr: u64, text: []const u8) !bool {
+        const bp = self.findBreakpoint(addr) orelse return false;
+        if (bp.cond) |c| allocator.free(c);
+        bp.cond = null;
+        if (text.len > 0) {
+            bp.cond = try allocator.dupe(u8, text);
+        }
+        return true;
     }
 
     pub fn setBreakpointEnabled(self: *Debugger, index: usize, enabled: bool) !void {
@@ -931,6 +997,68 @@ pub const Debugger = struct {
         return try allocator.realloc(data, total);
     }
 };
+
+fn evalCondition(regs: Registers, cond: []const u8) bool {
+    const ops = [_][]const u8{ "==", "!=", "<=", ">=", "<", ">" };
+    var op_index: ?usize = null;
+    var op_len: usize = 0;
+    for (ops) |op| {
+        if (std.mem.indexOf(u8, cond, op)) |idx| {
+            if (op_index == null or idx < op_index.?) {
+                op_index = idx;
+                op_len = op.len;
+            }
+        }
+    }
+    const idx = op_index orelse return true;
+    const lhs = std.mem.trim(u8, cond[0..idx], " \t");
+    const rhs = std.mem.trim(u8, cond[idx + op_len ..], " \t");
+    const a = condValue(regs, lhs) orelse return true;
+    const b = condValue(regs, rhs) orelse return true;
+    const op = cond[idx .. idx + op_len];
+
+    if (std.mem.eql(u8, op, "==")) return a == b;
+    if (std.mem.eql(u8, op, "!=")) return a != b;
+    if (std.mem.eql(u8, op, "<=")) return a <= b;
+    if (std.mem.eql(u8, op, ">=")) return a >= b;
+    if (std.mem.eql(u8, op, "<")) return a < b;
+    if (std.mem.eql(u8, op, ">")) return a > b;
+    return true;
+}
+
+fn condValue(regs: Registers, text_in: []const u8) ?u64 {
+    const text = if (text_in.len > 0 and text_in[0] == '$') text_in[1..] else text_in;
+    if (text.len == 0) return null;
+
+    if (regValueByName(regs, text)) |v| return v;
+
+    if (std.mem.startsWith(u8, text, "0x") or std.mem.startsWith(u8, text, "0X")) {
+        return std.fmt.parseInt(u64, text[2..], 16) catch null;
+    }
+    return std.fmt.parseInt(u64, text, 10) catch null;
+}
+
+fn regValueByName(regs: Registers, name: []const u8) ?u64 {
+    if (std.mem.eql(u8, name, "rax")) return regs.rax;
+    if (std.mem.eql(u8, name, "rbx")) return regs.rbx;
+    if (std.mem.eql(u8, name, "rcx")) return regs.rcx;
+    if (std.mem.eql(u8, name, "rdx")) return regs.rdx;
+    if (std.mem.eql(u8, name, "rsi")) return regs.rsi;
+    if (std.mem.eql(u8, name, "rdi")) return regs.rdi;
+    if (std.mem.eql(u8, name, "rbp")) return regs.rbp;
+    if (std.mem.eql(u8, name, "rsp")) return regs.rsp;
+    if (std.mem.eql(u8, name, "rip")) return regs.rip;
+    if (std.mem.eql(u8, name, "r8")) return regs.r8;
+    if (std.mem.eql(u8, name, "r9")) return regs.r9;
+    if (std.mem.eql(u8, name, "r10")) return regs.r10;
+    if (std.mem.eql(u8, name, "r11")) return regs.r11;
+    if (std.mem.eql(u8, name, "r12")) return regs.r12;
+    if (std.mem.eql(u8, name, "r13")) return regs.r13;
+    if (std.mem.eql(u8, name, "r14")) return regs.r14;
+    if (std.mem.eql(u8, name, "r15")) return regs.r15;
+    if (std.mem.eql(u8, name, "eflags") or std.mem.eql(u8, name, "rflags")) return regs.eflags;
+    return null;
+}
 
 fn listTasks(allocator: std.mem.Allocator, pid: linux.pid_t) ![]linux.pid_t {
     var path_buf: [64]u8 = @splat(0);

@@ -26,6 +26,18 @@ pub const Symbol = struct {
     shndx: u16,
 };
 
+pub const Section = struct {
+    name: []const u8,
+    kind: u32,
+    flags: u64,
+    addr: u64,
+    offset: u64,
+    size: u64,
+    entsize: u64,
+    link: u32,
+    info: u32,
+};
+
 pub const Segment = struct {
     kind: u32,
     flags: u32,
@@ -54,6 +66,7 @@ pub const Elf = struct {
     shnum: u16,
     shstrndx: u16,
     segments: []Segment,
+    sections: []Section,
     symbols: []Symbol,
 
     pub fn init(allocator: std.mem.Allocator, data: []const u8) !Elf {
@@ -95,13 +108,20 @@ pub const Elf = struct {
         var symbols = std.ArrayList(Symbol).empty;
         errdefer symbols.deinit(allocator);
 
+        var sections = std.ArrayList(Section).empty;
+        errdefer sections.deinit(allocator);
+
         if (shnum > 0 and shoff != 0 and shentsize >= 64) {
+            try parseSections(allocator, data, shoff, shentsize, shnum, shstrndx, &sections);
             try parseSymbols(allocator, data, shoff, shentsize, shnum, &symbols);
         }
 
         const owned = try symbols.toOwnedSlice(allocator);
         errdefer allocator.free(owned);
         std.mem.sort(Symbol, owned, {}, symbolLessThan);
+
+        const owned_sections = try sections.toOwnedSlice(allocator);
+        errdefer allocator.free(owned_sections);
 
         return .{
             .data = data,
@@ -113,14 +133,27 @@ pub const Elf = struct {
             .shnum = shnum,
             .shstrndx = shstrndx,
             .segments = segments,
+            .sections = owned_sections,
             .symbols = owned,
         };
     }
 
     pub fn deinit(self: *Elf, allocator: std.mem.Allocator) void {
         allocator.free(self.segments);
+        allocator.free(self.sections);
         allocator.free(self.symbols);
         self.* = undefined;
+    }
+
+    pub fn findSection(self: Elf, name: []const u8) ?Section {
+        for (self.sections) |sec| {
+            if (std.mem.eql(u8, sec.name, name)) return sec;
+        }
+        return null;
+    }
+
+    pub fn sectionData(self: Elf, sec: Section) ?[]const u8 {
+        return slice(self.data, sec.offset, sec.size);
     }
 
     pub fn isPie(self: Elf) bool {
@@ -175,6 +208,40 @@ pub const Elf = struct {
 fn symbolLessThan(_: void, a: Symbol, b: Symbol) bool {
     if (a.value == b.value) return std.mem.lessThan(u8, a.name, b.name);
     return a.value < b.value;
+}
+
+fn parseSections(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    shoff: u64,
+    shentsize: u16,
+    shnum: u16,
+    shstrndx: u16,
+    out: *std.ArrayList(Section),
+) !void {
+    if (shstrndx >= shnum) return;
+
+    const str_hdr = shoff + @as(u64, shstrndx) * shentsize;
+    const str_off = try readU64(data, str_hdr + 24);
+    const str_size = try readU64(data, str_hdr + 32);
+    const strtab = slice(data, str_off, str_size) orelse return;
+
+    var i: usize = 0;
+    while (i < shnum) : (i += 1) {
+        const off = shoff + i * shentsize;
+        const name_off = try readU32(data, off);
+        try out.append(allocator, .{
+            .name = cstr(strtab, name_off),
+            .kind = try readU32(data, off + 4),
+            .flags = try readU64(data, off + 8),
+            .addr = try readU64(data, off + 16),
+            .offset = try readU64(data, off + 24),
+            .size = try readU64(data, off + 32),
+            .link = try readU32(data, off + 40),
+            .info = try readU32(data, off + 44),
+            .entsize = try readU64(data, off + 56),
+        });
+    }
 }
 
 fn parseSymbols(

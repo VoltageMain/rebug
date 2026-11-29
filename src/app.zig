@@ -5,6 +5,7 @@ const debugger = @import("debugger.zig");
 const elfmod = @import("elf.zig");
 const disasm = @import("disasm.zig");
 const modulesmod = @import("modules.zig");
+const unwind = @import("unwind.zig");
 
 const Focus = enum {
     disasm,
@@ -18,6 +19,16 @@ const BottomMode = enum {
     threads,
     java,
     breakpoints,
+    stack,
+    maps,
+    vectors,
+    patches,
+};
+
+const Patch = struct {
+    addr: u64,
+    original: []u8,
+    patched: []u8,
 };
 
 pub const App = struct {
@@ -49,8 +60,12 @@ pub const App = struct {
     out_fd: linux.fd_t = -1,
     console: [8192]u8 = @splat(0),
     console_len: usize = 0,
+    patches: std.ArrayList(Patch) = .empty,
+
     bottom: BottomMode = .hex,
     java_scroll: usize = 0,
+    maps_scroll: usize = 0,
+    vec_scroll: usize = 0,
 
     running: bool = true,
     size: term.Size = .{},
@@ -141,6 +156,7 @@ pub const App = struct {
             app.setStatusFmt("attached to pid {d} at 0x{x}", .{ app.dbg.pid, app.dbg.regs.rip });
         } else {
             try app.runToEntry();
+            app.modules.refresh(app.dbg.pid) catch {};
             app.cursor = if (app.dbg.state == .stopped) app.dbg.regs.rip else app.entry;
             app.hex_addr = app.cursor & ~@as(u64, 0xF);
             if (app.dbg.state == .stopped) {
@@ -182,6 +198,11 @@ pub const App = struct {
         if (self.dbg.pid > 0 and self.dbg.state != .exited and self.dbg.state != .signalled) {
             self.dbg.kill();
         }
+        for (self.patches.items) |p| {
+            self.allocator.free(p.original);
+            self.allocator.free(p.patched);
+        }
+        self.patches.deinit(self.allocator);
         self.dbg.deinit(self.allocator);
         self.modules.deinit();
         self.elf.deinit(self.allocator);
@@ -245,6 +266,7 @@ pub const App = struct {
                 'q' => self.running = false,
                 's' => try self.doStep(),
                 'c' => try self.doContinue(),
+                'u' => try self.doUntilCursor(),
                 'n' => try self.doNext(),
                 'f' => try self.doFinish(),
                 'b' => try self.toggleBreakpointAt(self.cursor),
@@ -252,11 +274,16 @@ pub const App = struct {
                 ':' => self.startCommand(""),
                 'x' => self.startCommand("x "),
                 'r' => self.resetView(),
+                'y' => self.copyToClipboard(self.cursor),
                 'o' => self.bottom = if (self.bottom == .console) .hex else .console,
                 'm' => self.bottom = if (self.bottom == .modules) .hex else .modules,
                 't' => self.bottom = if (self.bottom == .threads) .hex else .threads,
                 'v' => self.bottom = if (self.bottom == .java) .hex else .java,
                 'B' => self.bottom = if (self.bottom == .breakpoints) .hex else .breakpoints,
+                'S' => self.bottom = if (self.bottom == .stack) .hex else .stack,
+                'M' => self.bottom = if (self.bottom == .maps) .hex else .maps,
+                'P' => self.bottom = if (self.bottom == .patches) .hex else .patches,
+                'V' => self.bottom = if (self.bottom == .vectors) .hex else .vectors,
                 'j' => self.moveDown(),
                 'k' => self.moveUp(),
                 'J' => self.pageDown(),
@@ -277,6 +304,10 @@ pub const App = struct {
             .page_up => {
                 if (self.bottom == .java) {
                     self.java_scroll -|= self.hexRows();
+                } else if (self.bottom == .maps) {
+                    self.maps_scroll -|= self.hexRows();
+                } else if (self.bottom == .vectors) {
+                    self.vec_scroll -|= self.hexRows();
                 } else if (self.focus == .disasm) {
                     self.pageUp();
                 } else {
@@ -286,6 +317,10 @@ pub const App = struct {
             .page_down => {
                 if (self.bottom == .java) {
                     self.java_scroll +|= self.hexRows();
+                } else if (self.bottom == .maps) {
+                    self.maps_scroll +|= self.hexRows();
+                } else if (self.bottom == .vectors) {
+                    self.vec_scroll +|= self.hexRows();
                 } else if (self.focus == .disasm) {
                     self.pageDown();
                 } else {
@@ -403,6 +438,47 @@ pub const App = struct {
         return self.base + sym.value;
     }
 
+    fn findPattern(self: *App, pat: []const u8, mask: []const u8) ?u64 {
+        if (pat.len == 0 or pat.len != mask.len) return null;
+
+        var scanned: usize = 0;
+        const limit: usize = 128 * 1024 * 1024;
+
+        for (self.modules.all_ranges.items) |r| {
+            if ((r.perms & 1) == 0) continue;
+
+            var addr = r.start;
+            while (addr < r.end and scanned < limit) {
+                var chunk: [65536]u8 = undefined;
+                const n = self.dbg.readMemory(addr, &chunk) catch break;
+                if (n == 0) break;
+
+                if (n >= pat.len) {
+                    var i: usize = 0;
+                    while (i <= n - pat.len) : (i += 1) {
+                        var ok = true;
+                        var j: usize = 0;
+                        while (j < pat.len) : (j += 1) {
+                            if ((chunk[i + j] & mask[j]) != (pat[j] & mask[j])) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) return addr + i;
+                    }
+                }
+
+                scanned += n;
+                if (n < chunk.len) break;
+                const advance = if (n > pat.len - 1) n - (pat.len - 1) else n;
+                addr += advance;
+            }
+
+            if (scanned >= limit) break;
+        }
+        return null;
+    }
+
     fn inMainImage(self: *App, addr: u64) bool {
         if (addr < self.base) return false;
         const rel = addr - self.base;
@@ -435,6 +511,18 @@ pub const App = struct {
         }
         const reason = try self.dbg.step();
         self.afterStop(reason);
+    }
+
+    fn doUntilCursor(self: *App) !void {
+        if (self.dbg.state != .stopped) {
+            self.setStatus("process is not running");
+            return;
+        }
+        if (self.cursor == self.dbg.regs.rip) {
+            try self.doStep();
+            return;
+        }
+        try self.runToAddress(self.cursor);
     }
 
     fn doNext(self: *App) !void {
@@ -624,7 +712,32 @@ pub const App = struct {
             return;
         }
         if (std.mem.eql(u8, name, "s") or std.mem.eql(u8, name, "step") or std.mem.eql(u8, name, "si")) {
-            self.doStep() catch |err| self.setStatusFmt("step failed: {s}", .{@errorName(err)});
+            var count: usize = 1;
+            if (it.next()) |tok| count = std.fmt.parseInt(usize, tok, 10) catch 1;
+            if (count > 100000) count = 100000;
+            var i: usize = 0;
+            while (i < count and self.dbg.state == .stopped) : (i += 1) {
+                self.doStep() catch |err| {
+                    self.setStatusFmt("step failed: {s}", .{@errorName(err)});
+                    return;
+                };
+            }
+            return;
+        }
+        if (std.mem.eql(u8, name, "until") or std.mem.eql(u8, name, "u")) {
+            const arg = it.next() orelse {
+                self.doUntilCursor() catch |err| self.setStatusFmt("until failed: {s}", .{@errorName(err)});
+                return;
+            };
+            const addr = self.parseAddress(arg) orelse {
+                self.setStatusFmt("unknown address: {s}", .{arg});
+                return;
+            };
+            if (addr == self.dbg.regs.rip) {
+                self.doStep() catch |err| self.setStatusFmt("step failed: {s}", .{@errorName(err)});
+            } else {
+                self.runToAddress(addr) catch |err| self.setStatusFmt("until failed: {s}", .{@errorName(err)});
+            }
             return;
         }
         if (std.mem.eql(u8, name, "c") or std.mem.eql(u8, name, "continue") or std.mem.eql(u8, name, "run")) {
@@ -664,12 +777,54 @@ pub const App = struct {
             return;
         }
         if (std.mem.eql(u8, name, "b") or std.mem.eql(u8, name, "break")) {
-            const arg = it.next();
-            const addr = if (arg) |a| self.parseAddress(a) orelse {
-                self.setStatusFmt("unknown address: {s}", .{a});
-                return;
-            } else self.cursor;
+            var addr = self.cursor;
+            var cond_buf: [256]u8 = @splat(0);
+            var cond_len: usize = 0;
+
+            if (it.next()) |a| {
+                if (std.mem.eql(u8, a, "if")) {
+                    cond_len = collectCondition(&it, &cond_buf);
+                } else {
+                    addr = self.parseAddress(a) orelse {
+                        self.setStatusFmt("unknown address: {s}", .{a});
+                        return;
+                    };
+                    if (it.next()) |t| {
+                        if (std.mem.eql(u8, t, "if")) {
+                            cond_len = collectCondition(&it, &cond_buf);
+                        }
+                    }
+                }
+            }
+
             self.toggleBreakpointAt(addr) catch |err| self.setStatusFmt("breakpoint failed: {s}", .{@errorName(err)});
+            if (cond_len > 0) {
+                _ = self.dbg.setBreakpointCondition(self.allocator, addr, cond_buf[0..cond_len]) catch {};
+                self.setStatusFmt("breakpoint at 0x{x} if {s}", .{ addr, cond_buf[0..cond_len] });
+            }
+            return;
+        }
+        if (std.mem.eql(u8, name, "cond") or std.mem.eql(u8, name, "condition")) {
+            const addr_s = it.next() orelse {
+                self.setStatus("usage: cond <addr> <expr>");
+                return;
+            };
+            const addr = self.parseAddress(addr_s) orelse {
+                self.setStatusFmt("unknown address: {s}", .{addr_s});
+                return;
+            };
+            var cond_buf: [256]u8 = @splat(0);
+            const cond_len = collectCondition(&it, &cond_buf);
+            if (cond_len == 0) {
+                self.setStatus("usage: cond <addr> <expr>");
+                return;
+            }
+            const ok = self.dbg.setBreakpointCondition(self.allocator, addr, cond_buf[0..cond_len]) catch false;
+            if (ok) {
+                self.setStatusFmt("condition set: {s}", .{cond_buf[0..cond_len]});
+            } else {
+                self.setStatus("no breakpoint at that address");
+            }
             return;
         }
         if (std.mem.eql(u8, name, "bl") or std.mem.eql(u8, name, "breakpoints")) {
@@ -678,6 +833,49 @@ pub const App = struct {
         }
         if (std.mem.eql(u8, name, "threads") or std.mem.eql(u8, name, "thr")) {
             self.bottom = .threads;
+            return;
+        }
+        if (std.mem.eql(u8, name, "copy") or std.mem.eql(u8, name, "y")) {
+            const arg = it.next();
+            const addr = if (arg) |a| self.parseAddress(a) orelse {
+                self.setStatusFmt("unknown address: {s}", .{a});
+                return;
+            } else self.cursor;
+            self.copyToClipboard(addr);
+            return;
+        }
+        if (std.mem.eql(u8, name, "find") or std.mem.eql(u8, name, "search")) {
+            const arg = it.next() orelse {
+                self.setStatus("usage: find <hex pattern with ?? wildcards>");
+                return;
+            };
+            var pat: [64]u8 = @splat(0);
+            var mask: [64]u8 = @splat(0);
+            const plen = parsePattern(arg, &pat, &mask) orelse {
+                self.setStatus("invalid pattern");
+                return;
+            };
+            const found = self.findPattern(pat[0..plen], mask[0..plen]);
+            if (found) |addr| {
+                self.cursor = addr;
+                self.hex_addr = addr & ~@as(u64, 0xF);
+                self.focus = .disasm;
+                self.bottom = .hex;
+                self.setStatusFmt("found at 0x{x}", .{addr});
+            } else {
+                self.setStatus("pattern not found");
+            }
+            return;
+        }
+        if (std.mem.eql(u8, name, "vec") or std.mem.eql(u8, name, "vectors")) {
+            self.bottom = .vectors;
+            self.vec_scroll = 0;
+            return;
+        }
+        if (std.mem.eql(u8, name, "maps") or std.mem.eql(u8, name, "map")) {
+            self.modules.refresh(self.dbg.pid) catch {};
+            self.bottom = .maps;
+            self.maps_scroll = 0;
             return;
         }
         if (std.mem.eql(u8, name, "modules") or std.mem.eql(u8, name, "mods")) {
@@ -807,6 +1005,31 @@ pub const App = struct {
             return;
         }
 
+        if (std.mem.eql(u8, name, "revert") or std.mem.eql(u8, name, "undo")) {
+            const arg = it.next();
+            if (arg) |tok| {
+                const num = std.fmt.parseInt(usize, tok, 10) catch 0;
+                if (num == 0 or num > self.patches.items.len) {
+                    self.setStatus("no such patch");
+                    return;
+                }
+                const p = self.patches.items[num - 1];
+                _ = self.dbg.writeMemory(p.addr, p.original) catch {};
+                self.allocator.free(p.original);
+                self.allocator.free(p.patched);
+                _ = self.patches.orderedRemove(num - 1);
+                self.setStatusFmt("reverted patch {d}", .{num});
+            } else {
+                for (self.patches.items) |p| {
+                    _ = self.dbg.writeMemory(p.addr, p.original) catch {};
+                    self.allocator.free(p.original);
+                    self.allocator.free(p.patched);
+                }
+                self.patches.clearRetainingCapacity();
+                self.setStatus("reverted all patches");
+            }
+            return;
+        }
         if (std.mem.eql(u8, name, "patch") or std.mem.eql(u8, name, "p")) {
             const addr_s = it.next() orelse {
                 self.setStatus("usage: patch <address> <hex bytes>");
@@ -825,10 +1048,36 @@ pub const App = struct {
                 self.setStatus("invalid hex bytes");
                 return;
             };
+            const original = self.allocator.alloc(u8, count) catch return;
+            errdefer self.allocator.free(original);
+            const patched = self.allocator.dupe(u8, bytes[0..count]) catch {
+                self.allocator.free(original);
+                return;
+            };
+            const got = self.dbg.readMemory(addr, original) catch 0;
+            if (got != count) {
+                self.allocator.free(original);
+                self.allocator.free(patched);
+                self.setStatus("cannot read original bytes");
+                return;
+            }
             const written = self.dbg.writeMemory(addr, bytes[0..count]) catch |err| {
+                self.allocator.free(original);
+                self.allocator.free(patched);
                 self.setStatusFmt("patch failed: {s}", .{@errorName(err)});
                 return;
             };
+            self.patches.append(self.allocator, .{
+                .addr = addr,
+                .original = original,
+                .patched = patched,
+            }) catch {
+                self.allocator.free(original);
+                self.allocator.free(patched);
+                self.setStatus("out of memory");
+                return;
+            };
+            self.bottom = .patches;
             self.setStatusFmt("patched {d} byte(s) at 0x{x}", .{ written, addr });
             return;
         }
@@ -899,6 +1148,19 @@ pub const App = struct {
         if (std.mem.eql(u8, name, "r15")) return &self.dbg.regs.r15;
         if (std.mem.eql(u8, name, "eflags") or std.mem.eql(u8, name, "rflags")) return &self.dbg.regs.eflags;
         return null;
+    }
+
+    fn copyToClipboard(self: *App, addr: u64) void {
+        var text_buf: [32]u8 = undefined;
+        const text = std.fmt.bufPrint(&text_buf, "0x{x:0>16}", .{addr}) catch return;
+
+        var b64_buf: [64]u8 = undefined;
+        const encoded = std.base64.standard.Encoder.encode(&b64_buf, text);
+
+        self.screen.raw("\x1b]52;c;");
+        self.screen.raw(encoded);
+        self.screen.raw("\x07");
+        self.setStatusFmt("copied 0x{x}", .{addr});
     }
 
     fn setStatus(self: *App, text: []const u8) void {
@@ -992,6 +1254,10 @@ pub const App = struct {
             .threads => self.drawThreads(l),
             .java => self.drawJava(l),
             .breakpoints => self.drawBreakpoints(l),
+            .stack => self.drawStack(l),
+            .maps => self.drawMaps(l),
+            .vectors => self.drawVectors(l),
+            .patches => self.drawPatches(l),
         }
         self.drawStatus(l);
         self.drawHelp(l);
@@ -1217,32 +1483,35 @@ pub const App = struct {
         if (row < inner_h) {
             s.moveTo(2 + @as(u16, @intCast(row)), l.regs_x + 1);
             s.fg(term.Color.bright_white);
-            s.raw("Stack");
+            s.raw("Call stack");
             s.reset();
             row += 1;
         }
 
-        var i: usize = 0;
-        while (row < inner_h and i < 8) : (i += 1) {
-            const addr = self.dbg.regs.rsp +% i * 8;
-            var raw: [8]u8 = undefined;
-            const n = self.dbg.readMemory(addr, &raw) catch 0;
-            var value: u64 = 0;
-            if (n == 8) value = std.mem.readInt(u64, raw[0..8], .little);
+        var frames: [32]StackFrame = undefined;
+        const frame_count = self.buildStack(&frames);
 
+        var fi: usize = 0;
+        while (row < inner_h and fi < frame_count) : (fi += 1) {
             s.moveTo(2 + @as(u16, @intCast(row)), l.regs_x + 1);
-            if (inner_w >= 36) {
-                s.fg(term.Color.dim);
-                s.print("0x{x:0>16}", .{addr});
-                s.fg(term.Color.bright_blue);
-                s.print("  {x:0>16}", .{value});
-            } else if (inner_w >= 16) {
-                s.fg(term.Color.bright_blue);
-                s.print("{x:0>16}", .{value});
-            } else {
-                s.fg(term.Color.bright_blue);
-                s.print("{x:0>8}", .{value & 0xFFFFFFFF});
-            }
+            s.fg(term.Color.dim);
+            s.print("#{d} ", .{fi});
+            s.fg(term.Color.bright_cyan);
+            s.print("0x{x}", .{frames[fi].pc});
+            s.fg(term.Color.bright_white);
+            s.raw(" ");
+            const label = frames[fi].label[0..frames[fi].label_len];
+            const used: usize = 3 + 18;
+            const avail = if (inner_w > used) inner_w - used else 0;
+            s.raw(label[0..@min(label.len, avail)]);
+            s.reset();
+            row += 1;
+        }
+
+        if (frame_count == 0 and row < inner_h) {
+            s.moveTo(2 + @as(u16, @intCast(row)), l.regs_x + 1);
+            s.fg(term.Color.dim);
+            s.raw("no unwind info");
             s.reset();
             row += 1;
         }
@@ -1302,7 +1571,7 @@ pub const App = struct {
             var i: usize = 0;
             while (i < row_bytes) : (i += 1) {
                 if (i < n) {
-                    s.fg(term.Color.bright_white);
+                    s.fg(if (self.isPatched(addr + i)) term.Color.bright_yellow else term.Color.bright_white);
                     s.print("{x:0>2} ", .{bytes[i]});
                 } else {
                     s.fg(term.Color.black);
@@ -1402,6 +1671,106 @@ pub const App = struct {
             if (nl == null) break;
             line_start = nl.? + 1;
         }
+    }
+
+    const StackFrame = struct {
+        pc: u64 = 0,
+        label: [128]u8 = @splat(0),
+        label_len: usize = 0,
+    };
+
+    fn unwindRegs(self: *App) unwind.Regs {
+        const r = self.dbg.regs;
+        var regs: unwind.Regs = @splat(0);
+        regs[0] = r.rax;
+        regs[1] = r.rdx;
+        regs[2] = r.rcx;
+        regs[3] = r.rbx;
+        regs[4] = r.rsi;
+        regs[5] = r.rdi;
+        regs[6] = r.rbp;
+        regs[7] = r.rsp;
+        regs[8] = r.r8;
+        regs[9] = r.r9;
+        regs[10] = r.r10;
+        regs[11] = r.r11;
+        regs[12] = r.r12;
+        regs[13] = r.r13;
+        regs[14] = r.r14;
+        regs[15] = r.r15;
+        regs[16] = r.rip;
+        return regs;
+    }
+
+    fn buildStack(self: *App, out: []StackFrame) usize {
+        var regs = self.unwindRegs();
+        var n: usize = 0;
+
+        while (n < out.len) {
+            const pc = regs[16];
+            const file = self.modules.fileForAddr(pc) orelse break;
+            const elf = file.elf orelse break;
+
+            out[n].pc = pc;
+            const label = self.symbolLabel(pc, &out[n].label);
+            out[n].label_len = label.len;
+
+            const step = unwind.compute(elf, file.base, regs) catch break;
+
+            var raw: [8]u8 = undefined;
+            const nr = self.dbg.readMemory(step.ra_location, &raw) catch break;
+            if (nr != 8) break;
+            const ret = std.mem.readInt(u64, raw[0..8], .little);
+
+            var new_rbp = regs[6];
+            if (step.rbp_same) {
+                new_rbp = regs[6];
+            } else if (step.rbp_location) |loc| {
+                var b: [8]u8 = undefined;
+                if ((self.dbg.readMemory(loc, &b) catch 0) == 8) {
+                    new_rbp = std.mem.readInt(u64, b[0..8], .little);
+                }
+            } else if (step.rbp_undefined) {
+                new_rbp = 0;
+            }
+
+            n += 1;
+            if (ret == 0 or ret == pc) break;
+
+            regs = @splat(0);
+            regs[16] = ret;
+            regs[7] = step.cfa;
+            regs[6] = new_rbp;
+        }
+
+        return n;
+    }
+
+    fn annotateValue(self: *App, value: u64, buf: []u8) []const u8 {
+        if (value == 0) return "";
+
+        if (self.modules.fileForAddr(value)) |file| {
+            const label = self.symbolLabel(value, buf);
+            if (label.len > 0) return label;
+            const name = std.fs.path.basename(file.path);
+            return std.fmt.bufPrint(buf, "<{s}+0x{x}>", .{ name, value - file.base }) catch "";
+        }
+
+        var text: [40]u8 = undefined;
+        const n = self.dbg.readMemory(value, &text) catch 0;
+        if (n >= 4) {
+            var printable: usize = 0;
+            while (printable < n and printable < text.len) : (printable += 1) {
+                const ch = text[printable];
+                if (ch == 0 or ch == '\n') break;
+                if (ch < 0x20 or ch >= 0x7F) break;
+            }
+            if (printable >= 4) {
+                return std.fmt.bufPrint(buf, "\"{s}\"", .{text[0..printable]}) catch "";
+            }
+        }
+
+        return "";
     }
 
     fn drawModules(self: *App, l: Layout) void {
@@ -1532,12 +1901,15 @@ pub const App = struct {
             var label_buf: [128]u8 = undefined;
             const label = self.symbolLabel(bp.addr, &label_buf);
             var buf: [200]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "{d}. 0x{x:0>16}  {s}  hits {d}  {s}", .{
+            const cond = if (bp.cond) |c| c else "";
+            const line = std.fmt.bufPrint(&buf, "{d}. 0x{x:0>16}  {s}  hits {d}  {s} {s}{s}", .{
                 i + 1,
                 bp.addr,
                 if (bp.enabled) "on " else "off",
                 bp.hits,
                 label,
+                if (cond.len > 0) "if " else "",
+                cond,
             }) catch "breakpoint";
             s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
             if (bp.enabled) s.fg(term.Color.bright_red) else s.fg(term.Color.dim);
@@ -1557,6 +1929,266 @@ pub const App = struct {
             }) catch "watchpoint";
             s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
             s.fg(term.Color.bright_magenta);
+            s.raw(line[0..@min(line.len, inner_w)]);
+            s.reset();
+            row += 1;
+        }
+    }
+
+    fn drawVectors(self: *App, l: Layout) void {
+        const s = &self.screen;
+        s.fg(term.Color.gray);
+        s.box(l.bottom_y, 0, l.width, l.bottom_h);
+        s.fg(term.Color.bright_white);
+        s.raw(" Vectors ");
+        s.reset();
+
+        const inner_w: usize = if (l.width > 2) l.width - 2 else 0;
+        const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
+        if (inner_w == 0) return;
+
+        var xbuf: [4096]u8 = @splat(0);
+        const xstate_ok = blk: {
+            self.dbg.readXstate(&xbuf) catch break :blk false;
+            break :blk true;
+        };
+        const xstate_bv: u64 = if (xstate_ok)
+            std.mem.readInt(u64, xbuf[512..520], .little)
+        else
+            0;
+        const avx = (xstate_bv & 0x4) != 0;
+
+        const total: usize = 16 + @as(usize, if (avx) 16 else 0);
+        if (self.vec_scroll >= total) self.vec_scroll = total - 1;
+
+        var row: usize = 0;
+        var idx = self.vec_scroll;
+        while (idx < total and row < inner_h) : (idx += 1) {
+            var buf: [200]u8 = undefined;
+            var line: []const u8 = "";
+            if (idx < 16) {
+                const words = self.dbg.fp.xmm_space[idx * 4 ..][0..4];
+                line = std.fmt.bufPrint(&buf, "xmm{d:<2} {x:0>8}{x:0>8}{x:0>8}{x:0>8}", .{
+                    idx, words[0], words[1], words[2], words[3],
+                }) catch "";
+            } else {
+                const i = idx - 16;
+                const off = 576 + i * 16;
+                var hi: [16]u8 = undefined;
+                @memcpy(hi[0..16], xbuf[off..][0..16]);
+                var ascii: [32]u8 = undefined;
+                const out = std.fmt.bufPrint(&ascii, "{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}", .{
+                    hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7],
+                    hi[8], hi[9], hi[10], hi[11], hi[12], hi[13], hi[14], hi[15],
+                }) catch "";
+                line = std.fmt.bufPrint(&buf, "ymm{d:<2}h {s}", .{ i, out }) catch "";
+            }
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            s.fg(term.Color.bright_blue);
+            s.raw(line[0..@min(line.len, inner_w)]);
+            s.reset();
+            row += 1;
+        }
+
+        if (!avx and row < inner_h) {
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            s.fg(term.Color.dim);
+            s.raw("AVX state not available");
+            s.reset();
+            row += 1;
+        }
+
+        if (row < inner_h) {
+            var buf: [160]u8 = undefined;
+            const f = self.dbg.regs.eflags;
+            const line = std.fmt.bufPrint(&buf, "eflags 0x{x}  CF{d} PF{d} AF{d} ZF{d} SF{d} TF{d} IF{d} DF{d} OF{d} IOPL{d} NT{d} RF{d} VM{d} AC{d}", .{
+                f,
+                @intFromBool((f & 0x1) != 0),
+                @intFromBool((f & 0x4) != 0),
+                @intFromBool((f & 0x10) != 0),
+                @intFromBool((f & 0x40) != 0),
+                @intFromBool((f & 0x80) != 0),
+                @intFromBool((f & 0x100) != 0),
+                @intFromBool((f & 0x200) != 0),
+                @intFromBool((f & 0x400) != 0),
+                @intFromBool((f & 0x800) != 0),
+                (f >> 12) & 0x3,
+                @intFromBool((f & 0x4000) != 0),
+                @intFromBool((f & 0x10000) != 0),
+                @intFromBool((f & 0x20000) != 0),
+                @intFromBool((f & 0x40000) != 0),
+            }) catch "";
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            s.fg(term.Color.dim);
+            s.raw(line[0..@min(line.len, inner_w)]);
+            s.reset();
+        }
+    }
+
+    fn drawStack(self: *App, l: Layout) void {
+        const s = &self.screen;
+        s.fg(term.Color.gray);
+        s.box(l.bottom_y, 0, l.width, l.bottom_h);
+        s.fg(term.Color.bright_white);
+        s.raw(" Call stack ");
+        s.reset();
+
+        const inner_w: usize = if (l.width > 2) l.width - 2 else 0;
+        const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
+        if (inner_w == 0) return;
+
+        var frames: [32]StackFrame = undefined;
+        const frame_count = self.buildStack(&frames);
+
+        var row: usize = 0;
+        var fi: usize = 0;
+        while (fi < frame_count and row < inner_h) : (fi += 1) {
+            var buf: [200]u8 = undefined;
+            const label = frames[fi].label[0..frames[fi].label_len];
+            const line = std.fmt.bufPrint(&buf, "#{d}  0x{x:0>16}  {s}", .{
+                fi,
+                frames[fi].pc,
+                label,
+            }) catch "frame";
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            if (fi == 0) s.fg(term.Color.bright_green) else s.fg(term.Color.bright_white);
+            s.raw(line[0..@min(line.len, inner_w)]);
+            s.reset();
+            row += 1;
+        }
+
+        if (row < inner_h) {
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            s.fg(term.Color.gray);
+            s.repeat('-', inner_w);
+            s.reset();
+            row += 1;
+        }
+
+        if (row < inner_h) {
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            s.fg(term.Color.bright_white);
+            s.raw("Stack");
+            s.reset();
+            row += 1;
+        }
+
+        var i: usize = 0;
+        while (row < inner_h and i < 16) : (i += 1) {
+            const addr = self.dbg.regs.rsp +% i * 8;
+            var raw: [8]u8 = undefined;
+            const n = self.dbg.readMemory(addr, &raw) catch 0;
+            if (n != 8) break;
+            const value = std.mem.readInt(u64, raw[0..8], .little);
+
+            var ann_buf: [128]u8 = undefined;
+            const ann = self.annotateValue(value, &ann_buf);
+
+            var buf: [200]u8 = undefined;
+            const line = std.fmt.bufPrint(&buf, "0x{x:0>16}  {x:0>16}  {s}", .{ addr, value, ann }) catch "";
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            s.fg(term.Color.dim);
+            s.raw(line[0..@min(line.len, inner_w)]);
+            s.reset();
+            row += 1;
+        }
+    }
+
+    fn drawMaps(self: *App, l: Layout) void {
+        const s = &self.screen;
+        s.fg(term.Color.gray);
+        s.box(l.bottom_y, 0, l.width, l.bottom_h);
+        s.fg(term.Color.bright_white);
+        s.print(" Memory map ({d}) ", .{self.modules.all_ranges.items.len});
+        s.reset();
+
+        const inner_w: usize = if (l.width > 2) l.width - 2 else 0;
+        const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
+        if (inner_w == 0) return;
+
+        if (self.maps_scroll >= self.modules.all_ranges.items.len) {
+            self.maps_scroll = self.modules.all_ranges.items.len - 1;
+        }
+
+        var row: usize = 0;
+        var i = self.maps_scroll;
+        while (i < self.modules.all_ranges.items.len and row < inner_h) : (i += 1) {
+            const r = self.modules.all_ranges.items[i];
+            var perms: [4]u8 = .{ '-', '-', '-', ' ' };
+            if ((r.perms & 1) != 0) perms[0] = 'r';
+            if ((r.perms & 2) != 0) perms[1] = 'w';
+            if ((r.perms & 4) != 0) perms[2] = 'x';
+
+            const contains = r.start <= self.dbg.regs.rsp and self.dbg.regs.rsp < r.end;
+            var buf: [256]u8 = undefined;
+            const line = std.fmt.bufPrint(&buf, "{s}0x{x:0>12}-0x{x:0>12} {s} {s}", .{
+                if (contains) ">" else " ",
+                r.start,
+                r.end,
+                perms[0..3],
+                r.path,
+            }) catch "";
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            if ((r.perms & 4) != 0 and (r.perms & 2) != 0) {
+                s.fg(term.Color.bright_red);
+            } else if ((r.perms & 4) != 0) {
+                s.fg(term.Color.bright_green);
+            } else if ((r.perms & 2) != 0) {
+                s.fg(term.Color.bright_yellow);
+            } else {
+                s.fg(term.Color.white);
+            }
+            s.raw(line[0..@min(line.len, inner_w)]);
+            s.reset();
+            row += 1;
+        }
+    }
+
+    fn isPatched(self: *App, addr: u64) bool {
+        for (self.patches.items) |p| {
+            if (addr >= p.addr and addr < p.addr + p.original.len) return true;
+        }
+        return false;
+    }
+
+    fn drawPatches(self: *App, l: Layout) void {
+        const s = &self.screen;
+        s.fg(term.Color.gray);
+        s.box(l.bottom_y, 0, l.width, l.bottom_h);
+        s.fg(term.Color.bright_white);
+        s.print(" Patches ({d}) ", .{self.patches.items.len});
+        s.reset();
+
+        const inner_w: usize = if (l.width > 2) l.width - 2 else 0;
+        const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
+        if (inner_w == 0) return;
+
+        if (self.patches.items.len == 0) {
+            s.moveTo(l.bottom_y + 1, 1);
+            s.fg(term.Color.dim);
+            s.raw("(no patches)");
+            s.reset();
+            return;
+        }
+
+        var row: usize = 0;
+        for (self.patches.items, 0..) |p, i| {
+            if (row >= inner_h) break;
+            var hexbuf: [64]u8 = @splat(0);
+            var hlen: usize = 0;
+            for (p.patched[0..@min(p.patched.len, 12)]) |b| {
+                const part = std.fmt.bufPrint(hexbuf[hlen..], "{x:0>2} ", .{b}) catch break;
+                hlen += part.len;
+            }
+            var buf: [200]u8 = undefined;
+            const line = std.fmt.bufPrint(&buf, "{d}. 0x{x:0>16}  {d} bytes  {s}", .{
+                i + 1,
+                p.addr,
+                p.original.len,
+                hexbuf[0..hlen],
+            }) catch "patch";
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            s.fg(term.Color.bright_yellow);
             s.raw(line[0..@min(line.len, inner_w)]);
             s.reset();
             row += 1;
@@ -1617,6 +2249,48 @@ fn readExePath(allocator: std.mem.Allocator, pid: linux.pid_t) ![:0]u8 {
     const rc = linux.readlink(z, &buf, buf.len);
     if (linux.errno(rc) != .SUCCESS or rc == 0) return error.UnknownProcess;
     return allocator.dupeSentinel(u8, buf[0..rc], 0);
+}
+
+fn collectCondition(it: anytype, out: []u8) usize {
+    var len: usize = 0;
+    var tok = it.next();
+    while (tok) |t| : (tok = it.next()) {
+        if (len > 0 and len < out.len) {
+            out[len] = ' ';
+            len += 1;
+        }
+        const n = @min(t.len, out.len - len);
+        @memcpy(out[len..][0..n], t[0..n]);
+        len += n;
+    }
+    return len;
+}
+
+fn parsePattern(text: []const u8, out: []u8, mask: []u8) ?usize {
+    var buf: [256]u8 = undefined;
+    var n: usize = 0;
+    for (text) |c| {
+        if (c == ' ' or c == '\t' or c == ',' or c == '-') continue;
+        if (n >= buf.len) return null;
+        buf[n] = c;
+        n += 1;
+    }
+    if (n == 0 or n % 2 != 0) return null;
+    const count = n / 2;
+    if (count > out.len) return null;
+
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const pair = buf[i * 2 .. i * 2 + 2];
+        if (pair[0] == '?' and pair[1] == '?') {
+            out[i] = 0;
+            mask[i] = 0;
+        } else {
+            out[i] = std.fmt.parseInt(u8, pair, 16) catch return null;
+            mask[i] = 0xFF;
+        }
+    }
+    return count;
 }
 
 fn parseHexBytes(text: []const u8, out: []u8) ?usize {
