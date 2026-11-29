@@ -2,6 +2,11 @@ const std = @import("std");
 const linux = std.os.linux;
 const posix = std.posix;
 
+const WALL: u32 = 0x40000000;
+const dr_base: usize = 0x350;
+const dr6_offset: usize = 0x380;
+const dr7_offset: usize = 0x388;
+
 pub const Registers = extern struct {
     r15: u64,
     r14: u64,
@@ -36,16 +41,49 @@ pub const Breakpoint = struct {
     addr: u64,
     original: u8,
     enabled: bool,
+    hits: u64 = 0,
+};
+
+pub const WatchKind = enum {
+    write,
+    read_write,
+};
+
+pub const Watchpoint = struct {
+    addr: u64,
+    size: u8,
+    kind: WatchKind,
+    index: u8,
+    enabled: bool,
 };
 
 pub const State = enum {
     stopped,
+    running,
     exited,
     signalled,
 };
 
+pub const ThreadState = enum {
+    stopped,
+    running,
+    exited,
+};
+
+pub const Thread = struct {
+    tid: linux.pid_t,
+    regs: Registers = undefined,
+    state: ThreadState = .stopped,
+    stop_signal: u8 = 0,
+    event: u16 = 0,
+    pending_hit: ?u64 = null,
+    stepping: bool = false,
+    auto_resume: bool = false,
+};
+
 pub const StopReason = union(enum) {
     breakpoint: u64,
+    watchpoint: u64,
     step,
     signal: u8,
     exited: u8,
@@ -61,28 +99,39 @@ pub const Error = error{
     MemoryReadFailed,
     MemoryWriteFailed,
     UnknownProcess,
+    NoFreeWatchpoint,
+    InvalidWatchpoint,
 };
 
 pub const Debugger = struct {
     pid: linux.pid_t = -1,
+    tid: linux.pid_t = -1,
     regs: Registers = undefined,
     state: State = .stopped,
     stop_signal: u8 = 0,
     exit_code: u8 = 0,
     term_signal: u8 = 0,
     mem_fd: linux.fd_t = -1,
+    seized: bool = false,
+    allocator: std.mem.Allocator = undefined,
 
     breakpoints: std.ArrayList(Breakpoint) = .empty,
+    watchpoints: std.ArrayList(Watchpoint) = .empty,
+    threads: std.ArrayList(Thread) = .empty,
+
     pending_hit: ?u64 = null,
     stepping: bool = false,
+    last_reason: StopReason = .none,
 
-    pub fn init() Debugger {
-        return .{};
+    pub fn init(allocator: std.mem.Allocator) Debugger {
+        return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *Debugger, allocator: std.mem.Allocator) void {
         self.detach();
         self.breakpoints.deinit(allocator);
+        self.watchpoints.deinit(allocator);
+        self.threads.deinit(allocator);
         self.* = undefined;
     }
 
@@ -98,6 +147,7 @@ pub const Debugger = struct {
         const pid: linux.pid_t = @intCast(rc);
 
         if (pid == 0) {
+            _ = linux.syscall1(.personality, 0x0040000);
             const trace = linux.ptrace(linux.PTRACE.TRACEME, 0, 0, 0, 0);
             if (linux.errno(trace) != .SUCCESS) linux.exit(127);
 
@@ -123,13 +173,62 @@ pub const Debugger = struct {
         if (linux.errno(wr) != .SUCCESS) return Error.WaitFailed;
         if (!linux.W.IFSTOPPED(status)) return Error.ExecFailed;
 
-        const opts = linux.PTRACE.O.EXITKILL;
+        const opts = linux.PTRACE.O.EXITKILL | linux.PTRACE.O.TRACECLONE | linux.PTRACE.O.TRACEEXEC;
         const opt_rc = linux.ptrace(linux.PTRACE.SETOPTIONS, pid, 0, opts, 0);
         if (linux.errno(opt_rc) != .SUCCESS) return Error.PtraceFailed;
 
-        try self.refreshRegs();
+        const t = try self.ensureThread(pid);
+        const gr = linux.ptrace(linux.PTRACE.GETREGS, pid, 0, @intFromPtr(&t.regs), 0);
+        if (linux.errno(gr) != .SUCCESS) return Error.PtraceFailed;
+
+        self.loadThread(pid);
         self.openMem();
         self.state = .stopped;
+        self.last_reason = .none;
+    }
+
+    pub fn attach(self: *Debugger, allocator: std.mem.Allocator, pid: linux.pid_t) !void {
+        self.pid = pid;
+        self.seized = true;
+
+        const tids = try listTasks(allocator, pid);
+        defer allocator.free(tids);
+
+        const opts = linux.PTRACE.O.EXITKILL | linux.PTRACE.O.TRACECLONE | linux.PTRACE.O.TRACEEXEC;
+        var seized_count: usize = 0;
+        for (tids) |tid| {
+            const rc = linux.ptrace(linux.PTRACE.SEIZE, tid, 0, opts, 0);
+            if (linux.errno(rc) == .SUCCESS) {
+                _ = try self.ensureThread(tid);
+                seized_count += 1;
+            }
+        }
+        if (seized_count == 0) return Error.UnknownProcess;
+
+        for (self.threads.items) |t| {
+            _ = linux.ptrace(linux.PTRACE.INTERRUPT, t.tid, 0, 0, 0);
+        }
+
+        var waited: usize = 0;
+        while (waited < seized_count) {
+            var status: u32 = 0;
+            const wr = linux.waitpid(-1, @ptrCast(&status), WALL);
+            if (linux.errno(wr) != .SUCCESS) break;
+            try self.collectStop(@intCast(wr), status);
+            waited += 1;
+        }
+
+        if (self.findThread(pid) != null) {
+            self.loadThread(pid);
+        } else if (self.threads.items.len > 0) {
+            self.loadThread(self.threads.items[0].tid);
+        } else {
+            return Error.UnknownProcess;
+        }
+
+        self.openMem();
+        self.state = .stopped;
+        self.last_reason = .none;
     }
 
     pub fn detach(self: *Debugger) void {
@@ -137,10 +236,14 @@ pub const Debugger = struct {
             _ = linux.close(self.mem_fd);
             self.mem_fd = -1;
         }
-        if (self.pid > 0) {
-            _ = linux.ptrace(linux.PTRACE.DETACH, self.pid, 0, 0, 0);
-            self.pid = -1;
+        for (self.threads.items) |t| {
+            if (t.state == .stopped) {
+                _ = linux.ptrace(linux.PTRACE.DETACH, t.tid, 0, 0, 0);
+            }
         }
+        self.threads.clearRetainingCapacity();
+        self.pid = -1;
+        self.tid = -1;
     }
 
     fn openMem(self: *Debugger) void {
@@ -157,14 +260,54 @@ pub const Debugger = struct {
         if (linux.errno(rc2) == .SUCCESS) self.mem_fd = @intCast(rc2);
     }
 
+    pub fn findThread(self: *Debugger, tid: linux.pid_t) ?*Thread {
+        for (self.threads.items) |*t| {
+            if (t.tid == tid) return t;
+        }
+        return null;
+    }
+
+    fn ensureThread(self: *Debugger, tid: linux.pid_t) !*Thread {
+        if (self.findThread(tid)) |t| return t;
+        try self.threads.append(self.allocator, .{ .tid = tid });
+        return &self.threads.items[self.threads.items.len - 1];
+    }
+
+    fn loadThread(self: *Debugger, tid: linux.pid_t) void {
+        const t = self.findThread(tid) orelse return;
+        self.tid = tid;
+        self.regs = t.regs;
+        self.pending_hit = t.pending_hit;
+        self.stepping = t.stepping;
+        self.stop_signal = t.stop_signal;
+    }
+
+    fn saveThread(self: *Debugger) void {
+        const t = self.findThread(self.tid) orelse return;
+        t.regs = self.regs;
+        t.pending_hit = self.pending_hit;
+        t.stepping = self.stepping;
+        t.stop_signal = self.stop_signal;
+    }
+
+    pub fn threadCount(self: *Debugger) usize {
+        var n: usize = 0;
+        for (self.threads.items) |t| {
+            if (t.state != .exited) n += 1;
+        }
+        return n;
+    }
+
     pub fn refreshRegs(self: *Debugger) !void {
-        const rc = linux.ptrace(linux.PTRACE.GETREGS, self.pid, 0, @intFromPtr(&self.regs), 0);
+        const rc = linux.ptrace(linux.PTRACE.GETREGS, self.tid, 0, @intFromPtr(&self.regs), 0);
         if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
+        self.saveThread();
     }
 
     pub fn writeRegs(self: *Debugger) !void {
-        const rc = linux.ptrace(linux.PTRACE.SETREGS, self.pid, 0, @intFromPtr(&self.regs), 0);
+        const rc = linux.ptrace(linux.PTRACE.SETREGS, self.tid, 0, @intFromPtr(&self.regs), 0);
         if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
+        self.saveThread();
     }
 
     pub fn setRip(self: *Debugger, rip: u64) !void {
@@ -172,159 +315,348 @@ pub const Debugger = struct {
         try self.writeRegs();
     }
 
-    fn wait(self: *Debugger) !void {
-        var status: u32 = 0;
-        const wr = linux.waitpid(self.pid, @ptrCast(&status), 0);
-        if (linux.errno(wr) != .SUCCESS) return Error.WaitFailed;
-        try self.applyStatus(status);
-    }
-
-    fn applyStatus(self: *Debugger, status: u32) !void {
+    fn collectStop(self: *Debugger, tid: linux.pid_t, status: u32) !void {
+        const t = try self.ensureThread(tid);
         if (linux.W.IFEXITED(status)) {
-            self.state = .exited;
-            self.exit_code = linux.W.EXITSTATUS(status);
+            t.state = .exited;
+            if (tid == self.pid) {
+                self.state = .exited;
+                self.exit_code = linux.W.EXITSTATUS(status);
+            }
             return;
         }
         if (linux.W.IFSIGNALED(status)) {
-            self.state = .signalled;
-            self.term_signal = @intCast(@intFromEnum(linux.W.TERMSIG(status)));
+            t.state = .exited;
+            if (tid == self.pid) {
+                self.state = .signalled;
+                self.term_signal = @intCast(@intFromEnum(linux.W.TERMSIG(status)));
+            }
             return;
         }
         if (linux.W.IFSTOPPED(status)) {
-            self.state = .stopped;
-            self.stop_signal = @intCast(@intFromEnum(linux.W.STOPSIG(status)));
-            try self.refreshRegs();
+            t.state = .stopped;
+            t.stop_signal = @intCast(@intFromEnum(linux.W.STOPSIG(status)));
+            t.event = @intCast(status >> 16);
+            const rc = linux.ptrace(linux.PTRACE.GETREGS, tid, 0, @intFromPtr(&t.regs), 0);
+            if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
+        }
+    }
+
+    fn markRunning(self: *Debugger, tid: linux.pid_t) void {
+        if (self.findThread(tid)) |t| t.state = .running;
+    }
+
+    fn anyRunning(self: *Debugger) bool {
+        for (self.threads.items) |t| {
+            if (t.state == .running) return true;
+        }
+        return false;
+    }
+
+    fn stopAllExcept(self: *Debugger, except: linux.pid_t) !void {
+        for (self.threads.items) |t| {
+            if (t.tid == except or t.state != .running) continue;
+            if (self.seized) {
+                _ = linux.ptrace(linux.PTRACE.INTERRUPT, t.tid, 0, 0, 0);
+            } else {
+                _ = linux.kill(t.tid, .STOP);
+            }
+        }
+
+        while (self.anyRunning()) {
+            var status: u32 = 0;
+            const wr = linux.waitpid(-1, @ptrCast(&status), WALL);
+            if (linux.errno(wr) != .SUCCESS) break;
+            try self.collectStop(@intCast(wr), status);
+        }
+    }
+
+    fn resumeThread(self: *Debugger, tid: linux.pid_t, sig: u8) !void {
+        const rc = linux.ptrace(linux.PTRACE.CONT, tid, 0, sig, 0);
+        if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
+        self.markRunning(tid);
+    }
+
+    fn resumeAll(self: *Debugger, sig: u8) !void {
+        for (self.threads.items) |t| {
+            if (t.state != .stopped) continue;
+            try self.resumeThread(t.tid, sig);
+        }
+    }
+
+    fn isTransparent(sig: u8) bool {
+        return sig == @intFromEnum(linux.SIG.CHLD) or
+            sig == @intFromEnum(linux.SIG.WINCH) or
+            sig == @intFromEnum(linux.SIG.PIPE) or
+            sig == @intFromEnum(linux.SIG.URG) or
+            sig == @intFromEnum(linux.SIG.CONT);
+    }
+
+    fn processEvent(self: *Debugger, tid: linux.pid_t, status: u32) !enum { running, done } {
+        try self.collectStop(tid, status);
+        const t = self.findThread(tid) orelse return .running;
+
+        if (t.state == .exited) {
+            if (tid == self.pid) return .done;
+            return .running;
+        }
+
+        const event = t.event;
+        if (event == linux.PTRACE.EVENT.CLONE or event == linux.PTRACE.EVENT.FORK or event == linux.PTRACE.EVENT.VFORK) {
+            var msg: usize = 0;
+            const rc = linux.ptrace(linux.PTRACE.GETEVENTMSG, tid, 0, @intFromPtr(&msg), 0);
+            if (linux.errno(rc) == .SUCCESS) {
+                const ntid: linux.pid_t = @intCast(msg);
+                const nt = try self.ensureThread(ntid);
+                nt.auto_resume = true;
+                if (self.watchpoints.items.len > 0) self.applyWatchpointsToTid(ntid) catch {};
+            }
+            _ = linux.ptrace(linux.PTRACE.CONT, tid, 0, 0, 0);
+            self.markRunning(tid);
+            return .running;
+        }
+
+        if (t.auto_resume) {
+            t.auto_resume = false;
+            _ = linux.ptrace(linux.PTRACE.CONT, tid, 0, 0, 0);
+            self.markRunning(tid);
+            return .running;
+        }
+
+        if (event == linux.PTRACE.EVENT.EXEC) {
+            _ = linux.ptrace(linux.PTRACE.CONT, tid, 0, 0, 0);
+            self.markRunning(tid);
+            return .running;
+        }
+
+        if (t.stop_signal != @intFromEnum(linux.SIG.TRAP) and isTransparent(t.stop_signal)) {
+            try self.resumeThread(tid, t.stop_signal);
+            return .running;
+        }
+
+        self.loadThread(tid);
+        try self.stopAllExcept(tid);
+        self.loadThread(tid);
+        self.last_reason = try self.handleStopFor(tid);
+        self.state = .stopped;
+        return .done;
+    }
+
+    fn waitForEvent(self: *Debugger) !void {
+        while (true) {
+            var status: u32 = 0;
+            const wr = linux.waitpid(-1, @ptrCast(&status), WALL);
+            if (linux.errno(wr) != .SUCCESS) return Error.WaitFailed;
+            const result = try self.processEvent(@intCast(wr), status);
+            if (result == .done) return;
+        }
+    }
+
+    pub fn pollStop(self: *Debugger) !enum { running, done } {
+        while (true) {
+            var status: u32 = 0;
+            const wr = linux.waitpid(-1, @ptrCast(&status), WALL | linux.W.NOHANG);
+            if (linux.errno(wr) != .SUCCESS) return Error.WaitFailed;
+            if (wr == 0) return .running;
+            const result = try self.processEvent(@intCast(wr), status);
+            if (result == .done) return .done;
         }
     }
 
     pub fn stopReason(self: *Debugger) !StopReason {
-        return self.handleStop();
+        return self.last_reason;
     }
 
     pub fn resumeAsync(self: *Debugger, sig: u8) !void {
-        try self.skipPendingBreakpoint();
+        try self.skipPendingAll();
         if (self.state != .stopped) return;
-        try self.resumeWithSignal(sig);
+        try self.resumeAll(sig);
+        self.state = .running;
     }
 
-    fn skipPendingBreakpoint(self: *Debugger) !void {
-        if (self.pending_hit == null) return;
-        self.stepping = true;
-        const rc = linux.ptrace(linux.PTRACE.SINGLESTEP, self.pid, 0, 0, 0);
-        if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
-        try self.wait();
-        _ = try self.handleStop();
-    }
+    fn skipPendingAll(self: *Debugger) !void {
+        var addrs: [64]u64 = undefined;
+        var n: usize = 0;
 
-    pub fn pollStop(self: *Debugger) !enum { running, done } {
-        var status: u32 = 0;
-        const wr = linux.waitpid(self.pid, @ptrCast(&status), linux.W.NOHANG);
-        if (linux.errno(wr) != .SUCCESS) return Error.WaitFailed;
-        if (wr == 0) return .running;
-        try self.applyStatus(status);
-        return .done;
-    }
-
-    pub fn interrupt(self: *Debugger) void {
-        if (self.pid > 0) _ = linux.kill(self.pid, .STOP);
-    }
-
-    fn handleStop(self: *Debugger) !StopReason {
-        if (self.state != .stopped) {
-            return switch (self.state) {
-                .exited => .{ .exited = self.exit_code },
-                .signalled => .{ .signalled = self.term_signal },
-                .stopped => .none,
-            };
-        }
-
-        if (self.stepping) {
-            self.stepping = false;
-            if (self.pending_hit) |addr| {
-                try self.insertBreakpoint(addr);
-                self.pending_hit = null;
+        for (self.threads.items) |*t| {
+            if (t.pending_hit == null or t.state != .stopped) continue;
+            const addr = t.pending_hit.?;
+            if (n < addrs.len) {
+                addrs[n] = addr;
+                n += 1;
             }
-            return .step;
+
+            t.stepping = true;
+            const rc = linux.ptrace(linux.PTRACE.SINGLESTEP, t.tid, 0, 0, 0);
+            if (linux.errno(rc) != .SUCCESS) continue;
+
+            var status: u32 = 0;
+            const wr = linux.waitpid(t.tid, @ptrCast(&status), WALL);
+            if (linux.errno(wr) != .SUCCESS) continue;
+            try self.collectStop(t.tid, status);
+
+            const tt = self.findThread(t.tid) orelse continue;
+            tt.stepping = false;
+            tt.pending_hit = null;
         }
 
-        if (self.stop_signal == @intFromEnum(linux.SIG.TRAP)) {
-            const addr = self.regs.rip -% 1;
-            for (self.breakpoints.items, 0..) |bp, i| {
-                if (bp.addr == addr and bp.enabled) {
-                    _ = i;
-                    try self.writeByte(addr, bp.original);
-                    self.regs.rip = addr;
-                    try self.writeRegs();
-                    self.pending_hit = addr;
-                    return .{ .breakpoint = addr };
-                }
+        self.pending_hit = null;
+        self.stepping = false;
+
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            var dup = false;
+            var j: usize = 0;
+            while (j < i) : (j += 1) {
+                if (addrs[j] == addrs[i]) dup = true;
             }
+            if (!dup) self.insertBreakpoint(addrs[i]) catch {};
         }
+    }
 
-        return .{ .signal = self.stop_signal };
+    pub fn clearPending(self: *Debugger) void {
+        for (self.threads.items) |*t| t.pending_hit = null;
+        self.pending_hit = null;
     }
 
     pub fn step(self: *Debugger) !StopReason {
         if (self.state != .stopped) return .none;
+        const t = self.findThread(self.tid) orelse return .none;
+        if (t.state != .stopped) return .none;
 
-        if (self.pending_hit != null) {
-            self.stepping = true;
-        } else {
-            if (self.pending_hit) |addr| {
-                try self.insertBreakpoint(addr);
-                self.pending_hit = null;
+        const had_pending = t.pending_hit;
+        t.stepping = true;
+
+        const rc = linux.ptrace(linux.PTRACE.SINGLESTEP, t.tid, 0, 0, 0);
+        if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
+
+        var status: u32 = 0;
+        const wr = linux.waitpid(t.tid, @ptrCast(&status), WALL);
+        if (linux.errno(wr) != .SUCCESS) return Error.WaitFailed;
+        try self.collectStop(t.tid, status);
+
+        const tt = self.findThread(t.tid) orelse return .none;
+        if (tt.state == .exited) {
+            self.state = if (t.tid == self.pid) .exited else self.state;
+            self.last_reason = .{ .exited = self.exit_code };
+            return self.last_reason;
+        }
+
+        tt.stepping = false;
+        if (had_pending) |addr| {
+            tt.pending_hit = null;
+            self.insertBreakpoint(addr) catch {};
+            self.loadThread(tt.tid);
+            self.last_reason = .step;
+            return .step;
+        }
+
+        self.loadThread(tt.tid);
+        if (tt.stop_signal == @intFromEnum(linux.SIG.TRAP) and tt.event == 0) {
+            const addr = tt.regs.rip -% 1;
+            if (self.findBreakpoint(addr)) |bp| {
+                if (bp.enabled) {
+                    self.last_reason = try self.handleStopFor(tt.tid);
+                    self.state = .stopped;
+                    return self.last_reason;
+                }
             }
         }
 
-        const rc = linux.ptrace(linux.PTRACE.SINGLESTEP, self.pid, 0, 0, 0);
-        if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
-        try self.wait();
-        return self.handleStop();
+        self.last_reason = .step;
+        self.state = .stopped;
+        return .step;
     }
 
     pub fn cont(self: *Debugger) !StopReason {
         if (self.state != .stopped) return .none;
-
-        try self.skipPendingBreakpoint();
+        try self.skipPendingAll();
         if (self.state != .stopped) {
             return switch (self.state) {
                 .exited => .{ .exited = self.exit_code },
                 .signalled => .{ .signalled = self.term_signal },
-                .stopped => .none,
+                else => .none,
             };
         }
-
-        try self.resumeWithSignal(0);
-        try self.wait();
-        return self.handleStop();
+        try self.resumeAll(0);
+        self.state = .running;
+        try self.waitForEvent();
+        return self.last_reason;
     }
 
     pub fn resumeSignal(self: *Debugger, sig: u8) !StopReason {
         if (self.state != .stopped) return .none;
-        try self.skipPendingBreakpoint();
-        if (self.state != .stopped) {
-            return switch (self.state) {
-                .exited => .{ .exited = self.exit_code },
-                .signalled => .{ .signalled = self.term_signal },
-                .stopped => .none,
-            };
-        }
-        try self.resumeWithSignal(sig);
-        try self.wait();
-        return self.handleStop();
+        try self.skipPendingAll();
+        if (self.state != .stopped) return self.last_reason;
+        try self.resumeThread(self.tid, sig);
+        self.state = .running;
+        try self.waitForEvent();
+        return self.last_reason;
     }
 
-    fn resumeWithSignal(self: *Debugger, sig: u8) !void {
-        const rc = linux.ptrace(linux.PTRACE.CONT, self.pid, 0, sig, 0);
-        if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
+    pub fn interrupt(self: *Debugger) void {
+        for (self.threads.items) |t| {
+            if (t.state != .running) continue;
+            if (self.seized) {
+                _ = linux.ptrace(linux.PTRACE.INTERRUPT, t.tid, 0, 0, 0);
+            } else {
+                _ = linux.kill(t.tid, .STOP);
+            }
+        }
     }
 
     pub fn kill(self: *Debugger) void {
         if (self.pid > 0) {
-            _ = linux.ptrace(linux.PTRACE.KILL, self.pid, 0, 0, 0);
+            for (self.threads.items) |t| {
+                _ = linux.ptrace(linux.PTRACE.KILL, t.tid, 0, 0, 0);
+            }
             _ = linux.kill(self.pid, .KILL);
             self.pid = -1;
+            self.tid = -1;
         }
+    }
+
+    fn handleStopFor(self: *Debugger, tid: linux.pid_t) !StopReason {
+        const t = self.findThread(tid) orelse return .none;
+        if (t.state != .stopped) {
+            if (t.state == .exited) return .{ .exited = self.exit_code };
+            return .none;
+        }
+
+        if (t.stop_signal == @intFromEnum(linux.SIG.TRAP) and t.event == 0) {
+            const addr = t.regs.rip -% 1;
+            if (self.findBreakpoint(addr)) |bp| {
+                if (bp.enabled) {
+                    try self.writeByte(addr, bp.original);
+                    t.regs.rip = addr;
+                    const rc = linux.ptrace(linux.PTRACE.SETREGS, tid, 0, @intFromPtr(&t.regs), 0);
+                    if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
+                    t.pending_hit = addr;
+                    if (self.findBreakpoint(addr)) |hit_bp| hit_bp.hits += 1;
+                    if (tid == self.tid) {
+                        self.regs = t.regs;
+                        self.pending_hit = addr;
+                    }
+                    return .{ .breakpoint = addr };
+                }
+            }
+
+            const dr6 = self.peekUserTid(tid, dr6_offset) catch 0;
+            if ((dr6 & 0xF) != 0) {
+                _ = self.pokeUserTid(tid, dr6_offset, 0) catch {};
+                var i: usize = 0;
+                while (i < 4) : (i += 1) {
+                    if ((dr6 & (@as(usize, 1) << @intCast(i))) != 0) {
+                        for (self.watchpoints.items) |wp| {
+                            if (wp.index == i) return .{ .watchpoint = wp.addr };
+                        }
+                    }
+                }
+                return .{ .watchpoint = 0 };
+            }
+        }
+
+        return .{ .signal = t.stop_signal };
     }
 
     pub fn findBreakpoint(self: *Debugger, addr: u64) ?*Breakpoint {
@@ -366,10 +698,134 @@ pub const Debugger = struct {
         }
     }
 
+    pub fn setBreakpointEnabled(self: *Debugger, index: usize, enabled: bool) !void {
+        if (index >= self.breakpoints.items.len) return;
+        const bp = &self.breakpoints.items[index];
+        if (bp.enabled == enabled) return;
+        if (enabled) {
+            try self.insertBreakpoint(bp.addr);
+        } else {
+            try self.writeByte(bp.addr, bp.original);
+        }
+        bp.enabled = enabled;
+    }
+
     pub fn insertBreakpoint(self: *Debugger, addr: u64) !void {
         const bp = self.findBreakpoint(addr) orelse return;
         if (!bp.enabled) return;
         try self.writeByte(addr, 0xCC);
+    }
+
+    pub fn addWatchpoint(self: *Debugger, allocator: std.mem.Allocator, addr: u64, size_in: u8, kind: WatchKind) !usize {
+        if (size_in != 1 and size_in != 2 and size_in != 4 and size_in != 8) return Error.InvalidWatchpoint;
+        var size = size_in;
+        while (size > 1 and (addr % size) != 0) size /= 2;
+
+        var index: usize = 0;
+        while (index < 4) : (index += 1) {
+            var used = false;
+            for (self.watchpoints.items) |wp| {
+                if (wp.enabled and wp.index == index) used = true;
+            }
+            if (!used) break;
+        }
+        if (index >= 4) return Error.NoFreeWatchpoint;
+
+        try self.watchpoints.append(allocator, .{
+            .addr = addr,
+            .size = size,
+            .kind = kind,
+            .index = @intCast(index),
+            .enabled = true,
+        });
+        self.applyWatchpoints() catch |err| {
+            _ = self.watchpoints.pop();
+            return err;
+        };
+        return index;
+    }
+
+    pub fn removeWatchpoint(self: *Debugger, index: usize) !void {
+        for (self.watchpoints.items, 0..) |wp, i| {
+            if (wp.index == index) {
+                _ = self.watchpoints.orderedRemove(i);
+                try self.applyWatchpoints();
+                return;
+            }
+        }
+    }
+
+    fn applyWatchpoints(self: *Debugger) !void {
+        var dr7: u64 = 0;
+        for (self.watchpoints.items) |wp| {
+            if (!wp.enabled) continue;
+            const i: u6 = @intCast(wp.index);
+            dr7 |= @as(u64, 1) << (@as(u6, 2) * i);
+            const rw: u64 = switch (wp.kind) {
+                .write => 1,
+                .read_write => 3,
+            };
+            const len: u64 = switch (wp.size) {
+                1 => 0,
+                2 => 1,
+                4 => 3,
+                8 => 2,
+                else => 0,
+            };
+            dr7 |= rw << (16 + @as(u6, 4) * i);
+            dr7 |= len << (18 + @as(u6, 4) * i);
+        }
+
+        for (self.threads.items) |t| {
+            if (t.state == .exited) continue;
+            try self.applyWatchpointsToTidDr7(t.tid, dr7);
+        }
+    }
+
+    fn applyWatchpointsToTid(self: *Debugger, tid: linux.pid_t) !void {
+        var dr7: u64 = 0;
+        for (self.watchpoints.items) |wp| {
+            if (!wp.enabled) continue;
+            const i: u6 = @intCast(wp.index);
+            dr7 |= @as(u64, 1) << (@as(u6, 2) * i);
+            const rw: u64 = switch (wp.kind) {
+                .write => 1,
+                .read_write => 3,
+            };
+            const len: u64 = switch (wp.size) {
+                1 => 0,
+                2 => 1,
+                4 => 3,
+                8 => 2,
+                else => 0,
+            };
+            dr7 |= rw << (16 + @as(u6, 4) * i);
+            dr7 |= len << (18 + @as(u6, 4) * i);
+        }
+        try self.applyWatchpointsToTidDr7(tid, dr7);
+    }
+
+    fn applyWatchpointsToTidDr7(self: *Debugger, tid: linux.pid_t, dr7: u64) !void {
+        for (self.watchpoints.items) |wp| {
+            if (!wp.enabled) continue;
+            try self.pokeUserTid(tid, dr_base + @as(usize, wp.index) * 8, @intCast(wp.addr));
+        }
+        try self.pokeUserTid(tid, dr6_offset, 0);
+        try self.pokeUserTid(tid, dr7_offset, @intCast(dr7));
+    }
+
+    fn peekUserTid(self: *Debugger, tid: linux.pid_t, off: usize) !usize {
+        _ = self;
+        var value: usize = 0;
+        const rc = linux.ptrace(linux.PTRACE.PEEKUSER, tid, off, @intFromPtr(&value), 0);
+        if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
+        return value;
+    }
+
+    fn pokeUserTid(self: *Debugger, tid: linux.pid_t, off: usize, value: usize) !void {
+        _ = self;
+        const rc = linux.ptrace(linux.PTRACE.POKEUSER, tid, off, value, 0);
+        if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
     }
 
     pub fn readByte(self: *Debugger, addr: u64) !u8 {
@@ -408,7 +864,7 @@ pub const Debugger = struct {
             var word = try self.peekWord(word_addr);
             const mask = ~(@as(usize, 0xFF) << shift);
             word = (word & mask) | (@as(usize, data[done]) << shift);
-            const rc = linux.ptrace(linux.PTRACE.POKEDATA, self.pid, @intCast(word_addr), word, 0);
+            const rc = linux.ptrace(linux.PTRACE.POKEDATA, self.tid, @intCast(word_addr), word, 0);
             if (linux.errno(rc) != .SUCCESS) return done;
             done += 1;
         }
@@ -432,9 +888,10 @@ pub const Debugger = struct {
     }
 
     fn peekWord(self: *Debugger, addr: u64) !usize {
-        const rc = linux.ptrace(linux.PTRACE.PEEKDATA, self.pid, @intCast(addr), 0, 0);
+        var value: usize = 0;
+        const rc = linux.ptrace(linux.PTRACE.PEEKDATA, self.tid, @intCast(addr), @intFromPtr(&value), 0);
         if (linux.errno(rc) != .SUCCESS) return Error.MemoryReadFailed;
-        return rc;
+        return value;
     }
 
     pub fn readFileAlloc(
@@ -474,6 +931,42 @@ pub const Debugger = struct {
         return try allocator.realloc(data, total);
     }
 };
+
+fn listTasks(allocator: std.mem.Allocator, pid: linux.pid_t) ![]linux.pid_t {
+    var path_buf: [64]u8 = @splat(0);
+    const path = std.fmt.bufPrint(path_buf[0..63], "/proc/{d}/task", .{pid}) catch return Error.UnknownProcess;
+    path_buf[path.len] = 0;
+    const z: [*:0]const u8 = @ptrCast(&path_buf);
+
+    const rc = linux.openat(linux.AT.FDCWD, z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return Error.UnknownProcess;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var list = std.ArrayList(linux.pid_t).empty;
+    errdefer list.deinit(allocator);
+
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = linux.getdents64(fd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        var off: usize = 0;
+        while (off < n) {
+            const d: *align(1) linux.dirent64 = @ptrCast(&buf[off]);
+            const name_off = off + @offsetOf(linux.dirent64, "name");
+            const name_ptr: [*:0]const u8 = @ptrCast(&buf[name_off]);
+            const name = std.mem.span(name_ptr);
+            if (name.len > 0 and std.ascii.isDigit(name[0])) {
+                const tid = std.fmt.parseInt(linux.pid_t, name, 10) catch 0;
+                if (tid > 0) try list.append(allocator, tid);
+            }
+            if (d.reclen == 0) break;
+            off += d.reclen;
+        }
+    }
+
+    return list.toOwnedSlice(allocator);
+}
 
 test "register struct size" {
     try std.testing.expectEqual(@as(usize, 27 * 8), @sizeOf(Registers));

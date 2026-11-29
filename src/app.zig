@@ -4,10 +4,20 @@ const term = @import("term.zig");
 const debugger = @import("debugger.zig");
 const elfmod = @import("elf.zig");
 const disasm = @import("disasm.zig");
+const modulesmod = @import("modules.zig");
 
 const Focus = enum {
     disasm,
     hex,
+};
+
+const BottomMode = enum {
+    hex,
+    console,
+    modules,
+    threads,
+    java,
+    breakpoints,
 };
 
 pub const App = struct {
@@ -32,49 +42,79 @@ pub const App = struct {
     status: [256]u8 = @splat(0),
     status_len: usize = 0,
 
+    modules: modulesmod.Modules,
+    java_mode: bool = false,
+    minecraft: bool = false,
+
     out_fd: linux.fd_t = -1,
     console: [8192]u8 = @splat(0),
     console_len: usize = 0,
-    show_console: bool = false,
+    bottom: BottomMode = .hex,
+    java_scroll: usize = 0,
 
     running: bool = true,
     size: term.Size = .{},
 
     pub fn init(
         allocator: std.mem.Allocator,
-        target: [:0]const u8,
+        target: ?[:0]const u8,
+        attach_pid: ?linux.pid_t,
         argv: [*:null]const ?[*:0]const u8,
         envp: [*:null]const ?[*:0]const u8,
+        java_mode: bool,
+        minecraft: bool,
     ) !App {
         var terminal = try term.Terminal.init();
         errdefer terminal.deinit();
 
-        const data = try debugger.Debugger.readFileAlloc(allocator, target, 256 * 1024 * 1024);
-        errdefer allocator.free(data);
-
-        var elf = try elfmod.Elf.init(allocator, data);
-        errdefer elf.deinit(allocator);
-
-        var dbg = debugger.Debugger.init();
+        var dbg = debugger.Debugger.init(allocator);
         errdefer dbg.deinit(allocator);
 
+        var data: []u8 = undefined;
+        var elf: elfmod.Elf = undefined;
+        var path: [:0]const u8 = undefined;
+        var attached = false;
+
         var pipe_fds = [2]linux.fd_t{ -1, -1 };
-        if (linux.errno(linux.pipe(&pipe_fds)) == .SUCCESS) {
-            const fl = linux.fcntl(pipe_fds[0], linux.F.GETFL, 0);
-            if (linux.errno(fl) == .SUCCESS) {
-                const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
-                _ = linux.fcntl(pipe_fds[0], linux.F.SETFL, fl | nonblock);
-            }
-        }
         errdefer {
             if (pipe_fds[0] >= 0) _ = linux.close(pipe_fds[0]);
             if (pipe_fds[1] >= 0) _ = linux.close(pipe_fds[1]);
         }
 
-        try dbg.spawn(target.ptr, argv, envp, pipe_fds[1]);
-        if (pipe_fds[1] >= 0) {
-            _ = linux.close(pipe_fds[1]);
-            pipe_fds[1] = -1;
+        if (attach_pid) |pid| {
+            attached = true;
+            path = try readExePath(allocator, pid);
+            errdefer allocator.free(path);
+
+            data = try debugger.Debugger.readFileAlloc(allocator, path, 256 * 1024 * 1024);
+            errdefer allocator.free(data);
+
+            elf = try elfmod.Elf.init(allocator, data);
+            errdefer elf.deinit(allocator);
+
+            try dbg.attach(allocator, pid);
+        } else {
+            path = target.?;
+
+            data = try debugger.Debugger.readFileAlloc(allocator, path, 256 * 1024 * 1024);
+            errdefer allocator.free(data);
+
+            elf = try elfmod.Elf.init(allocator, data);
+            errdefer elf.deinit(allocator);
+
+            if (linux.errno(linux.pipe(&pipe_fds)) == .SUCCESS) {
+                const fl = linux.fcntl(pipe_fds[0], linux.F.GETFL, 0);
+                if (linux.errno(fl) == .SUCCESS) {
+                    const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
+                    _ = linux.fcntl(pipe_fds[0], linux.F.SETFL, fl | nonblock);
+                }
+            }
+
+            try dbg.spawn(path.ptr, argv, envp, pipe_fds[1]);
+            if (pipe_fds[1] >= 0) {
+                _ = linux.close(pipe_fds[1]);
+                pipe_fds[1] = -1;
+            }
         }
 
         var app = App{
@@ -83,22 +123,31 @@ pub const App = struct {
             .dbg = dbg,
             .elf_data = data,
             .elf = elf,
-            .target = target,
+            .target = path,
+            .modules = modulesmod.Modules.init(allocator),
+            .java_mode = java_mode,
+            .minecraft = minecraft,
             .out_fd = pipe_fds[0],
         };
         app.size = terminal.size;
+        if (java_mode) app.bottom = .java;
+        app.modules.refresh(app.dbg.pid) catch {};
         app.base = app.findBase() orelse 0;
         app.entry = app.base + app.elf.entry;
 
-        try app.runToEntry();
-
-        app.cursor = if (app.dbg.state == .stopped) app.dbg.regs.rip else app.entry;
-        app.hex_addr = app.cursor & ~@as(u64, 0xF);
-
-        if (app.dbg.state == .stopped) {
-            app.setStatusFmt("stopped at 0x{x}", .{app.dbg.regs.rip});
+        if (attached) {
+            app.cursor = app.dbg.regs.rip;
+            app.hex_addr = app.cursor & ~@as(u64, 0xF);
+            app.setStatusFmt("attached to pid {d} at 0x{x}", .{ app.dbg.pid, app.dbg.regs.rip });
         } else {
-            app.describeStop(.none);
+            try app.runToEntry();
+            app.cursor = if (app.dbg.state == .stopped) app.dbg.regs.rip else app.entry;
+            app.hex_addr = app.cursor & ~@as(u64, 0xF);
+            if (app.dbg.state == .stopped) {
+                app.setStatusFmt("stopped at 0x{x}", .{app.dbg.regs.rip});
+            } else {
+                app.describeStop(.none);
+            }
         }
 
         return app;
@@ -121,7 +170,7 @@ pub const App = struct {
             return;
         };
         self.dbg.removeBreakpoint(self.entry) catch {};
-        self.dbg.pending_hit = null;
+        self.dbg.clearPending();
         self.describeStop(reason);
     }
 
@@ -134,6 +183,7 @@ pub const App = struct {
             self.dbg.kill();
         }
         self.dbg.deinit(self.allocator);
+        self.modules.deinit();
         self.elf.deinit(self.allocator);
         self.allocator.free(self.elf_data);
         self.allocator.free(self.target);
@@ -202,7 +252,11 @@ pub const App = struct {
                 ':' => self.startCommand(""),
                 'x' => self.startCommand("x "),
                 'r' => self.resetView(),
-                'o' => self.show_console = !self.show_console,
+                'o' => self.bottom = if (self.bottom == .console) .hex else .console,
+                'm' => self.bottom = if (self.bottom == .modules) .hex else .modules,
+                't' => self.bottom = if (self.bottom == .threads) .hex else .threads,
+                'v' => self.bottom = if (self.bottom == .java) .hex else .java,
+                'B' => self.bottom = if (self.bottom == .breakpoints) .hex else .breakpoints,
                 'j' => self.moveDown(),
                 'k' => self.moveUp(),
                 'J' => self.pageDown(),
@@ -220,8 +274,24 @@ pub const App = struct {
             .down => if (self.focus == .disasm) self.moveDown() else self.hexMove(1),
             .left => self.hexMove(-1),
             .right => self.hexMove(1),
-            .page_up => if (self.focus == .disasm) self.pageUp() else self.hexPage(-1),
-            .page_down => if (self.focus == .disasm) self.pageDown() else self.hexPage(1),
+            .page_up => {
+                if (self.bottom == .java) {
+                    self.java_scroll -|= self.hexRows();
+                } else if (self.focus == .disasm) {
+                    self.pageUp();
+                } else {
+                    self.hexPage(-1);
+                }
+            },
+            .page_down => {
+                if (self.bottom == .java) {
+                    self.java_scroll +|= self.hexRows();
+                } else if (self.focus == .disasm) {
+                    self.pageDown();
+                } else {
+                    self.hexPage(1);
+                }
+            },
             .home => {
                 self.cursor = self.entry;
                 self.hex_addr = self.cursor & ~@as(u64, 0xF);
@@ -325,6 +395,14 @@ pub const App = struct {
         return prev;
     }
 
+    fn symbolStart(self: *App, addr: u64) ?u64 {
+        if (self.modules.lookupName(addr)) |hit| return hit.start;
+        if (!self.inMainImage(addr)) return null;
+        const rel = addr - self.base;
+        const sym = self.elf.lookupName(rel) orelse return null;
+        return self.base + sym.value;
+    }
+
     fn inMainImage(self: *App, addr: u64) bool {
         if (addr < self.base) return false;
         const rel = addr - self.base;
@@ -335,14 +413,11 @@ pub const App = struct {
         return false;
     }
 
-    fn symbolStart(self: *App, addr: u64) ?u64 {
-        if (!self.inMainImage(addr)) return null;
-        const rel = addr - self.base;
-        const sym = self.elf.lookupName(rel) orelse return null;
-        return self.base + sym.value;
-    }
-
     fn symbolLabel(self: *App, addr: u64, buf: []u8) []const u8 {
+        if (self.modules.lookupName(addr)) |hit| {
+            if (hit.offset == 0) return std.fmt.bufPrint(buf, "{s}", .{hit.name}) catch "";
+            return std.fmt.bufPrint(buf, "{s}+0x{x}", .{ hit.name, hit.offset }) catch "";
+        }
         if (!self.inMainImage(addr)) return "";
         const rel = addr - self.base;
         const sym = self.elf.lookupName(rel) orelse return "";
@@ -473,6 +548,7 @@ pub const App = struct {
     fn describeStop(self: *App, reason: debugger.StopReason) void {
         switch (reason) {
             .breakpoint => |addr| self.setStatusFmt("breakpoint hit at 0x{x}", .{addr}),
+            .watchpoint => |addr| self.setStatusFmt("watchpoint hit at 0x{x}", .{addr}),
             .step => self.setStatusFmt("stepped to 0x{x}", .{self.dbg.regs.rip}),
             .signal => |sig| {
                 if (sig == 19) {
@@ -596,6 +672,115 @@ pub const App = struct {
             self.toggleBreakpointAt(addr) catch |err| self.setStatusFmt("breakpoint failed: {s}", .{@errorName(err)});
             return;
         }
+        if (std.mem.eql(u8, name, "bl") or std.mem.eql(u8, name, "breakpoints")) {
+            self.bottom = .breakpoints;
+            return;
+        }
+        if (std.mem.eql(u8, name, "threads") or std.mem.eql(u8, name, "thr")) {
+            self.bottom = .threads;
+            return;
+        }
+        if (std.mem.eql(u8, name, "modules") or std.mem.eql(u8, name, "mods")) {
+            self.modules.refresh(self.dbg.pid) catch {};
+            self.bottom = .modules;
+            self.setStatusFmt("{d} modules, {d} JIT symbols", .{
+                self.modules.fileCount(),
+                self.modules.perf_symbols.items.len,
+            });
+            return;
+        }
+        if (std.mem.eql(u8, name, "java") or std.mem.eql(u8, name, "jmethods")) {
+            self.modules.refresh(self.dbg.pid) catch {};
+            self.bottom = .java;
+            self.setStatusFmt("{d} JIT methods", .{self.modules.perf_symbols.items.len});
+            return;
+        }
+        if (std.mem.eql(u8, name, "reload") or std.mem.eql(u8, name, "refresh")) {
+            self.modules.refresh(self.dbg.pid) catch {};
+            self.setStatusFmt("reloaded {d} modules, {d} JIT symbols", .{
+                self.modules.fileCount(),
+                self.modules.perf_symbols.items.len,
+            });
+            return;
+        }
+        if (std.mem.eql(u8, name, "bdel")) {
+            const num_s = it.next() orelse {
+                self.setStatus("usage: bdel <number>");
+                return;
+            };
+            const num = std.fmt.parseInt(usize, num_s, 10) catch 0;
+            if (num == 0 or num > self.dbg.breakpoints.items.len) {
+                self.setStatus("no such breakpoint");
+                return;
+            }
+            const addr = self.dbg.breakpoints.items[num - 1].addr;
+            self.dbg.removeBreakpoint(addr) catch {};
+            self.setStatusFmt("deleted breakpoint {d}", .{num});
+            return;
+        }
+        if (std.mem.eql(u8, name, "ben") or std.mem.eql(u8, name, "bdis")) {
+            const num_s = it.next() orelse {
+                self.setStatus("usage: ben|bdis <number>");
+                return;
+            };
+            const num = std.fmt.parseInt(usize, num_s, 10) catch 0;
+            if (num == 0 or num > self.dbg.breakpoints.items.len) {
+                self.setStatus("no such breakpoint");
+                return;
+            }
+            const enable = std.mem.eql(u8, name, "ben");
+            self.dbg.setBreakpointEnabled(num - 1, enable) catch |err| {
+                self.setStatusFmt("failed: {s}", .{@errorName(err)});
+                return;
+            };
+            self.setStatusFmt("breakpoint {d} {s}", .{ num, if (enable) "enabled" else "disabled" });
+            return;
+        }
+        if (std.mem.eql(u8, name, "watch")) {
+            const addr_s = it.next() orelse {
+                self.setStatus("usage: watch <addr> [size] [rw]");
+                return;
+            };
+            const addr = self.parseAddress(addr_s) orelse {
+                self.setStatusFmt("unknown address: {s}", .{addr_s});
+                return;
+            };
+            var size: u8 = 8;
+            var kind: debugger.WatchKind = .write;
+            if (it.next()) |tok| {
+                if (std.mem.eql(u8, tok, "rw") or std.mem.eql(u8, tok, "read")) {
+                    kind = .read_write;
+                } else {
+                    size = std.fmt.parseInt(u8, tok, 10) catch size;
+                }
+            }
+            if (it.next()) |tok| {
+                if (std.mem.eql(u8, tok, "rw") or std.mem.eql(u8, tok, "read")) {
+                    kind = .read_write;
+                }
+            }
+            const index = self.dbg.addWatchpoint(self.allocator, addr, size, kind) catch |err| {
+                self.setStatusFmt("watch failed: {s}", .{@errorName(err)});
+                return;
+            };
+            self.bottom = .breakpoints;
+            self.setStatusFmt("watchpoint dr{d} at 0x{x}", .{ index, addr });
+            return;
+        }
+        if (std.mem.eql(u8, name, "unwatch")) {
+            const num_s = it.next() orelse {
+                self.setStatus("usage: unwatch <dr index>");
+                return;
+            };
+            const num = std.fmt.parseInt(usize, num_s, 10) catch 0;
+            self.dbg.removeWatchpoint(num) catch |err| {
+                self.setStatusFmt("unwatch failed: {s}", .{@errorName(err)});
+                return;
+            };
+            self.setStatusFmt("removed watchpoint dr{d}", .{num});
+            return;
+        }
+
         if (std.mem.eql(u8, name, "reg") or std.mem.eql(u8, name, "setreg")) {
             const reg_name = it.next() orelse {
                 self.setStatus("usage: reg <register> <value>");
@@ -674,7 +859,7 @@ pub const App = struct {
         if (std.mem.indexOfScalar(u8, text, '+')) |plus| {
             const sym_name = text[0..plus];
             const off_s = text[plus + 1 ..];
-            const sym_off = self.elf.lookupAddress(sym_name) orelse return null;
+            const sym_off = self.modules.lookupAddress(sym_name) orelse self.elf.lookupAddress(sym_name) orelse return null;
             const extra = if (std.mem.startsWith(u8, off_s, "0x"))
                 std.fmt.parseInt(u64, off_s[2..], 16) catch return null
             else
@@ -684,6 +869,7 @@ pub const App = struct {
         if (std.ascii.isDigit(text[0])) {
             return std.fmt.parseInt(u64, text, 10) catch null;
         }
+        if (self.modules.lookupAddressLoose(text)) |addr| return addr;
         const off = self.elf.lookupAddress(text) orelse return null;
         return self.base + off;
     }
@@ -799,10 +985,13 @@ pub const App = struct {
         self.drawHeader(l);
         self.drawDisasm(l);
         self.drawRegisters(l);
-        if (self.show_console) {
-            self.drawConsole(l);
-        } else {
-            self.drawHex(l);
+        switch (self.bottom) {
+            .hex => self.drawHex(l),
+            .console => self.drawConsole(l),
+            .modules => self.drawModules(l),
+            .threads => self.drawThreads(l),
+            .java => self.drawJava(l),
+            .breakpoints => self.drawBreakpoints(l),
         }
         self.drawStatus(l);
         self.drawHelp(l);
@@ -841,11 +1030,12 @@ pub const App = struct {
         var info_buf: [96]u8 = undefined;
         const state_name: []const u8 = switch (self.dbg.state) {
             .stopped => "stopped",
+            .running => "running",
             .exited => "exited",
             .signalled => "signal",
         };
-        const info = std.fmt.bufPrint(&info_buf, "pid {d}  {s}  rip 0x{x} ", .{
-            self.dbg.pid, state_name, self.dbg.regs.rip,
+        const info = std.fmt.bufPrint(&info_buf, "pid {d} tid {d} thr {d}  {s}  rip 0x{x} ", .{
+            self.dbg.pid, self.dbg.tid, self.dbg.threadCount(), state_name, self.dbg.regs.rip,
         }) catch "";
         if (info.len < l.width) {
             s.moveTo(0, l.width - @as(u16, @intCast(info.len)));
@@ -1214,6 +1404,165 @@ pub const App = struct {
         }
     }
 
+    fn drawModules(self: *App, l: Layout) void {
+        const s = &self.screen;
+        s.fg(term.Color.gray);
+        s.box(l.bottom_y, 0, l.width, l.bottom_h);
+        s.fg(term.Color.bright_white);
+        s.print(" Modules ({d}) ", .{self.modules.fileCount()});
+        s.reset();
+
+        const inner_w: usize = if (l.width > 2) l.width - 2 else 0;
+        const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
+        if (inner_w == 0) return;
+
+        var row: usize = 0;
+        for (self.modules.files.items) |*f| {
+            if (row >= inner_h) break;
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            s.fg(term.Color.bright_cyan);
+            s.print("0x{x:0>16} ", .{f.base});
+            if (f.elf != null) s.fg(term.Color.bright_white) else s.fg(term.Color.dim);
+            const name = std.fs.path.basename(f.path);
+            const shown = @min(name.len, if (inner_w > 19) inner_w - 19 else 0);
+            s.raw(name[0..shown]);
+            s.reset();
+            row += 1;
+        }
+    }
+
+    fn drawThreads(self: *App, l: Layout) void {
+        const s = &self.screen;
+        s.fg(term.Color.gray);
+        s.box(l.bottom_y, 0, l.width, l.bottom_h);
+        s.fg(term.Color.bright_white);
+        s.print(" Threads ({d}) ", .{self.dbg.threads.items.len});
+        s.reset();
+
+        const inner_w: usize = if (l.width > 2) l.width - 2 else 0;
+        const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
+        if (inner_w == 0) return;
+
+        var row: usize = 0;
+        for (self.dbg.threads.items) |t| {
+            if (row >= inner_h) break;
+            const current = t.tid == self.dbg.tid;
+            const state_name: []const u8 = switch (t.state) {
+                .stopped => "stopped",
+                .running => "running",
+                .exited => "exited",
+            };
+
+            var buf: [160]u8 = undefined;
+            const line = std.fmt.bufPrint(&buf, "{s}tid {d}  {s}  rip 0x{x}  sig {d}", .{
+                if (current) "> " else "  ",
+                t.tid,
+                state_name,
+                t.regs.rip,
+                t.stop_signal,
+            }) catch "thread";
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            if (current) s.fg(term.Color.bright_green) else s.fg(term.Color.bright_white);
+            const shown = @min(line.len, inner_w);
+            s.raw(line[0..shown]);
+            s.reset();
+            row += 1;
+        }
+    }
+
+    fn drawJava(self: *App, l: Layout) void {
+        const s = &self.screen;
+        s.fg(term.Color.gray);
+        s.box(l.bottom_y, 0, l.width, l.bottom_h);
+        s.fg(term.Color.bright_white);
+        s.print(" Java methods ({d}) ", .{self.modules.perf_symbols.items.len});
+        s.reset();
+
+        const inner_w: usize = if (l.width > 2) l.width - 2 else 0;
+        const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
+        if (inner_w == 0 or inner_h == 0) return;
+
+        if (self.modules.perf_symbols.items.len == 0) {
+            s.moveTo(l.bottom_y + 1, 1);
+            s.fg(term.Color.dim);
+            const hint = "no /tmp/perf-<pid>.map - use perf-map-agent or HotSpot perf map support";
+            s.raw(hint[0..@min(hint.len, inner_w)]);
+            s.reset();
+            return;
+        }
+
+        if (self.java_scroll >= self.modules.perf_symbols.items.len) {
+            self.java_scroll = self.modules.perf_symbols.items.len - 1;
+        }
+
+        var row: usize = 0;
+        var i = self.java_scroll;
+        while (i < self.modules.perf_symbols.items.len and row < inner_h) : (i += 1) {
+            const sym = self.modules.perf_symbols.items[i];
+            var buf: [16]u8 = undefined;
+            const addr = std.fmt.bufPrint(&buf, "0x{x:0>16} ", .{sym.start}) catch "0x";
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            s.fg(term.Color.bright_cyan);
+            s.raw(addr);
+            s.fg(term.Color.bright_white);
+            const avail = if (inner_w > addr.len) inner_w - addr.len else 0;
+            const shown = @min(sym.name.len, avail);
+            s.raw(sym.name[0..shown]);
+            s.reset();
+            row += 1;
+        }
+    }
+
+    fn drawBreakpoints(self: *App, l: Layout) void {
+        const s = &self.screen;
+        s.fg(term.Color.gray);
+        s.box(l.bottom_y, 0, l.width, l.bottom_h);
+        s.fg(term.Color.bright_white);
+        s.print(" Breakpoints ({d}) ", .{self.dbg.breakpoints.items.len + self.dbg.watchpoints.items.len});
+        s.reset();
+
+        const inner_w: usize = if (l.width > 2) l.width - 2 else 0;
+        const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
+        if (inner_w == 0) return;
+
+        var row: usize = 0;
+
+        for (self.dbg.breakpoints.items, 0..) |bp, i| {
+            if (row >= inner_h) return;
+            var label_buf: [128]u8 = undefined;
+            const label = self.symbolLabel(bp.addr, &label_buf);
+            var buf: [200]u8 = undefined;
+            const line = std.fmt.bufPrint(&buf, "{d}. 0x{x:0>16}  {s}  hits {d}  {s}", .{
+                i + 1,
+                bp.addr,
+                if (bp.enabled) "on " else "off",
+                bp.hits,
+                label,
+            }) catch "breakpoint";
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            if (bp.enabled) s.fg(term.Color.bright_red) else s.fg(term.Color.dim);
+            s.raw(line[0..@min(line.len, inner_w)]);
+            s.reset();
+            row += 1;
+        }
+
+        for (self.dbg.watchpoints.items) |wp| {
+            if (row >= inner_h) return;
+            var buf: [160]u8 = undefined;
+            const line = std.fmt.bufPrint(&buf, "dr{d} 0x{x:0>16}  size {d}  {s}", .{
+                wp.index,
+                wp.addr,
+                wp.size,
+                if (wp.kind == .write) "write" else "read/write",
+            }) catch "watchpoint";
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            s.fg(term.Color.bright_magenta);
+            s.raw(line[0..@min(line.len, inner_w)]);
+            s.reset();
+            row += 1;
+        }
+    }
+
     fn drawStatus(self: *App, l: Layout) void {
         _ = l;
         const s = &self.screen;
@@ -1257,6 +1606,18 @@ pub const App = struct {
         s.reset();
     }
 };
+
+fn readExePath(allocator: std.mem.Allocator, pid: linux.pid_t) ![:0]u8 {
+    var pbuf: [64]u8 = @splat(0);
+    const path = std.fmt.bufPrint(pbuf[0..63], "/proc/{d}/exe", .{pid}) catch return error.NameTooLong;
+    pbuf[path.len] = 0;
+    const z: [*:0]const u8 = @ptrCast(&pbuf);
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rc = linux.readlink(z, &buf, buf.len);
+    if (linux.errno(rc) != .SUCCESS or rc == 0) return error.UnknownProcess;
+    return allocator.dupeSentinel(u8, buf[0..rc], 0);
+}
 
 fn parseHexBytes(text: []const u8, out: []u8) ?usize {
     var buf: [128]u8 = undefined;

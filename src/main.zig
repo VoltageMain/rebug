@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const App = @import("app.zig").App;
 
-const version = "0.1.0";
+const version = "0.2.0";
 
 pub fn main(init: std.process.Init.Minimal) !void {
     if (builtin.cpu.arch != .x86_64) @compileError("rebug currently supports x86_64 Linux only");
@@ -16,31 +16,94 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return;
     }
 
-    const first = std.mem.span(args[1]);
-    if (std.mem.eql(u8, first, "-h") or std.mem.eql(u8, first, "--help")) {
+    var target: ?[:0]const u8 = null;
+    var attach_pid: ?linux.pid_t = null;
+    var java_mode = false;
+    var minecraft = false;
+    var target_index: ?usize = null;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = std.mem.span(args[i]);
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            printUsage();
+            return;
+        }
+        if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--version")) {
+            std.debug.print("rebug {s}\n", .{version});
+            return;
+        }
+        if (std.mem.eql(u8, arg, "--java")) {
+            java_mode = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--minecraft") or std.mem.eql(u8, arg, "mc")) {
+            minecraft = true;
+            java_mode = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--pid") or std.mem.eql(u8, arg, "--attach")) {
+            i += 1;
+            if (i >= args.len) {
+                std.debug.print("rebug: missing pid\n", .{});
+                return;
+            }
+            attach_pid = std.fmt.parseInt(linux.pid_t, std.mem.span(args[i]), 10) catch {
+                std.debug.print("rebug: invalid pid\n", .{});
+                return;
+            };
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--pid=")) {
+            attach_pid = std.fmt.parseInt(linux.pid_t, arg["--pid=".len..], 10) catch {
+                std.debug.print("rebug: invalid pid\n", .{});
+                return;
+            };
+            continue;
+        }
+        target = std.mem.span(args[i]);
+        target_index = i;
+        break;
+    }
+
+    if (attach_pid == null and target == null) {
         printUsage();
         return;
     }
-    if (std.mem.eql(u8, first, "-v") or std.mem.eql(u8, first, "--version")) {
-        std.debug.print("rebug {s}\n", .{version});
+    if (attach_pid != null and target != null) {
+        std.debug.print("rebug: choose either a program or --pid\n", .{});
         return;
     }
 
     const env_view = init.environ.block.view().slice;
     const envp: [*:null]const ?[*:0]const u8 = @ptrCast(init.environ.block.slice.ptr);
 
-    const target = try resolveTarget(allocator, first, env_view);
+    var resolved: ?[:0]const u8 = null;
+    var argv: [*:null]const ?[*:0]const u8 = @ptrCast(&[_]?[*:0]const u8{null});
 
     var argv_list = std.ArrayList(?[*:0]const u8).empty;
     defer argv_list.deinit(allocator);
-    try argv_list.append(allocator, args[1]);
-    for (args[2..]) |arg| try argv_list.append(allocator, arg);
-    try argv_list.append(allocator, null);
-    const argv: [*:null]const ?[*:0]const u8 = @ptrCast(argv_list.items.ptr);
 
-    var app = App.init(allocator, target, argv, envp) catch |err| {
+    if (target) |t| {
+        resolved = try resolveTarget(allocator, t, env_view);
+        const ti = target_index.?;
+        try argv_list.append(allocator, args[ti]);
+        for (args[ti + 1 ..]) |arg| try argv_list.append(allocator, arg);
+        try argv_list.append(allocator, null);
+        argv = @ptrCast(argv_list.items.ptr);
+    }
+
+    var app = App.init(
+        allocator,
+        resolved,
+        attach_pid,
+        argv,
+        envp,
+        java_mode,
+        minecraft,
+    ) catch |err| {
         std.debug.print("rebug: {s}\n", .{@errorName(err)});
-        allocator.free(target);
+        if (resolved) |r| allocator.free(r);
         return err;
     };
     defer app.deinit();
@@ -92,9 +155,14 @@ fn printUsage() void {
         \\rebug {s} - x64dbg-inspired TUI debugger for Linux
         \\
         \\usage: rebug <program> [args...]
+        \\       rebug -p <pid> [--java] [--minecraft]
         \\
-        \\  --help, -h      show this help
-        \\  --version, -v   show version
+        \\options:
+        \\  -p, --pid, --attach <pid>  attach to a running process
+        \\  --java                     enable Java JIT symbol mode (perf map)
+        \\  --minecraft                Java mode tuned for Minecraft
+        \\  --help, -h                 show this help
+        \\  --version, -v              show version
         \\
     , .{version});
 }
