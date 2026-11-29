@@ -41,6 +41,39 @@ pub const LineTable = struct {
         self.* = undefined;
     }
 
+    pub fn addressForLine(self: *LineTable, path_query: []const u8, line: u32) ?u64 {
+        for (self.rows) |row| {
+            if (row.end_seq or row.line != line or row.file >= self.files.len) continue;
+            if (pathMatches(self.files[row.file].path, path_query)) return row.addr;
+        }
+        return null;
+    }
+
+    pub fn nextLineAddress(self: *LineTable, addr: u64) ?u64 {
+        if (self.rows.len == 0) return null;
+        var lo: usize = 0;
+        var hi: usize = self.rows.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.rows[mid].addr <= addr) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo == 0) return null;
+        const cur = self.rows[lo - 1];
+        if (cur.end_seq) return null;
+
+        var i = lo;
+        while (i < self.rows.len) : (i += 1) {
+            const row = self.rows[i];
+            if (row.end_seq) return null;
+            if (row.file != cur.file or row.line != cur.line) return row.addr;
+        }
+        return null;
+    }
+
     pub fn lookup(self: *LineTable, addr: u64) ?Location {
         if (self.rows.len == 0) return null;
         var lo: usize = 0;
@@ -199,6 +232,18 @@ pub fn parse(allocator: std.mem.Allocator, elf: elfmod.Elf) !?LineTable {
         .rows = owned_rows,
         .files = owned_files,
     };
+}
+
+fn pathMatches(full: []const u8, query: []const u8) bool {
+    if (query.len == 0) return false;
+    if (std.mem.eql(u8, full, query)) return true;
+    if (std.mem.endsWith(u8, full, query)) {
+        if (full.len == query.len) return true;
+        const ch = full[full.len - query.len - 1];
+        if (ch == '/' or query[0] == '/') return true;
+    }
+    const base = std.fs.path.basename(full);
+    return std.mem.eql(u8, base, query);
 }
 
 fn rowLessThan(_: void, a: Row, b: Row) bool {

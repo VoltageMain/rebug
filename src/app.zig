@@ -53,6 +53,10 @@ pub const App = struct {
     cmd: [256]u8 = @splat(0),
     cmd_len: usize = 0,
     cmd_active: bool = false,
+    history: [64][192]u8 = @splat(@splat(0)),
+    history_lens: [64]u16 = @splat(0),
+    history_count: usize = 0,
+    history_pos: usize = 0,
 
     status: [256]u8 = @splat(0),
     status_len: usize = 0,
@@ -283,6 +287,7 @@ pub const App = struct {
                 'r' => self.resetView(),
                 'y' => self.copyToClipboard(self.cursor),
                 'R' => self.restart() catch |err| self.setStatusFmt("restart failed: {s}", .{@errorName(err)}),
+                'L' => self.doLineNext() catch |err| self.setStatusFmt("line step failed: {s}", .{@errorName(err)}),
                 'o' => self.bottom = if (self.bottom == .console) .hex else .console,
                 'm' => self.bottom = if (self.bottom == .modules) .hex else .modules,
                 't' => self.bottom = if (self.bottom == .threads) .hex else .threads,
@@ -522,6 +527,63 @@ pub const App = struct {
         self.afterStop(reason);
     }
 
+    fn refreshAfterExec(self: *App) !void {
+        const SavedBp = struct { addr: u64, enabled: bool, cond: ?[]u8 };
+        var saved = std.ArrayList(SavedBp).empty;
+        defer {
+            for (saved.items) |bp| if (bp.cond) |c| self.allocator.free(c);
+            saved.deinit(self.allocator);
+        }
+        for (self.dbg.breakpoints.items) |bp| {
+            const cond = if (bp.cond) |c| try self.allocator.dupe(u8, c) else null;
+            try saved.append(self.allocator, .{ .addr = bp.addr, .enabled = bp.enabled, .cond = cond });
+        }
+
+        if (readExePath(self.allocator, self.dbg.pid)) |new_path| {
+            if (!std.mem.eql(u8, new_path, self.target)) {
+                self.allocator.free(self.target);
+                self.target = new_path;
+            } else {
+                self.allocator.free(new_path);
+            }
+        } else |_| {}
+
+        const data = try debugger.Debugger.readFileAlloc(self.allocator, self.target, 512 * 1024 * 1024);
+        errdefer self.allocator.free(data);
+        var elf = try elfmod.Elf.init(self.allocator, data);
+        errdefer elf.deinit(self.allocator);
+
+        self.elf.deinit(self.allocator);
+        self.allocator.free(self.elf_data);
+        self.elf_data = data;
+        self.elf = elf;
+
+        self.base = self.findBase() orelse 0;
+        self.entry = self.base + self.elf.entry;
+        self.modules.refresh(self.dbg.pid) catch {};
+
+        self.dbg.clearBreakpoints(self.allocator);
+
+        for (saved.items) |bp| {
+            _ = self.dbg.toggleBreakpoint(self.allocator, bp.addr) catch continue;
+            if (bp.cond) |c| _ = self.dbg.setBreakpointCondition(self.allocator, bp.addr, c) catch {};
+            if (!bp.enabled) {
+                for (self.dbg.breakpoints.items, 0..) |cur, idx| {
+                    if (cur.addr == bp.addr) {
+                        self.dbg.setBreakpointEnabled(idx, false) catch {};
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.dbg.reapplyWatchpoints() catch {};
+
+        self.cursor = if (self.dbg.state == .stopped) self.dbg.regs.rip else self.entry;
+        self.hex_addr = self.cursor & ~@as(u64, 0xF);
+        self.setStatusFmt("exec: {s} at 0x{x}", .{ std.fs.path.basename(self.target), self.dbg.regs.rip });
+    }
+
     fn restart(self: *App) !void {
         if (self.attached) {
             self.setStatus("cannot restart an attached process");
@@ -616,6 +678,18 @@ pub const App = struct {
             return;
         }
         try self.runToAddress(self.cursor);
+    }
+
+    fn doLineNext(self: *App) !void {
+        if (self.dbg.state != .stopped) {
+            self.setStatus("process is not running");
+            return;
+        }
+        if (self.modules.nextLine(self.dbg.regs.rip)) |addr| {
+            try self.runToAddress(addr);
+        } else {
+            try self.doNext();
+        }
     }
 
     fn doNext(self: *App) !void {
@@ -719,6 +793,16 @@ pub const App = struct {
     }
 
     fn afterStop(self: *App, reason: debugger.StopReason) void {
+        if (reason == .exec) {
+            self.refreshAfterExec() catch |err| {
+                self.setStatusFmt("exec refresh failed: {s}", .{@errorName(err)});
+                return;
+            };
+            return;
+        }
+        if (self.java_mode and self.dbg.state == .stopped) {
+            self.modules.refreshPerf(self.dbg.pid);
+        }
         if (self.dbg.state == .stopped) {
             self.cursor = self.dbg.regs.rip;
             self.hex_addr = self.cursor & ~@as(u64, 0xF);
@@ -730,6 +814,7 @@ pub const App = struct {
         switch (reason) {
             .breakpoint => |addr| self.setStatusFmt("breakpoint hit at 0x{x}", .{addr}),
             .watchpoint => |addr| self.setStatusFmt("watchpoint hit at 0x{x}", .{addr}),
+            .exec => self.setStatusFmt("exec stopped at 0x{x}", .{self.dbg.regs.rip}),
             .step => self.setStatusFmt("stepped to 0x{x}", .{self.dbg.regs.rip}),
             .signal => |sig| {
                 if (sig == 19) {
@@ -761,6 +846,7 @@ pub const App = struct {
 
     fn startCommand(self: *App, prefix: []const u8) void {
         self.cmd_active = true;
+        self.history_pos = self.history_count;
         self.cmd_len = @min(prefix.len, self.cmd.len);
         @memcpy(self.cmd[0..self.cmd_len], prefix[0..self.cmd_len]);
     }
@@ -777,9 +863,49 @@ pub const App = struct {
                 if (self.cmd_len > 0) self.cmd_len -= 1;
             },
             .enter => {
+                const line = self.cmd[0..self.cmd_len];
+                if (line.len > 0) {
+                    if (self.history_count < self.history.len) {
+                        const idx = self.history_count;
+                        const n = @min(line.len, self.history[idx].len);
+                        @memcpy(self.history[idx][0..n], line[0..n]);
+                        self.history_lens[idx] = @intCast(n);
+                        self.history_count += 1;
+                    } else {
+                        var i: usize = 1;
+                        while (i < self.history.len) : (i += 1) {
+                            self.history[i - 1] = self.history[i];
+                            self.history_lens[i - 1] = self.history_lens[i];
+                        }
+                        const n = @min(line.len, self.history[self.history.len - 1].len);
+                        @memcpy(self.history[self.history.len - 1][0..n], line[0..n]);
+                        self.history_lens[self.history.len - 1] = @intCast(n);
+                    }
+                }
+                self.history_pos = self.history_count;
                 self.cmd_active = false;
-                self.executeCommand(self.cmd[0..self.cmd_len]);
+                self.executeCommand(line);
                 self.cmd_len = 0;
+            },
+            .up => {
+                if (self.history_pos > 0) {
+                    self.history_pos -= 1;
+                    const n = self.history_lens[self.history_pos];
+                    self.cmd_len = n;
+                    @memcpy(self.cmd[0..n], self.history[self.history_pos][0..n]);
+                }
+            },
+            .down => {
+                if (self.history_pos < self.history_count) {
+                    self.history_pos += 1;
+                    if (self.history_pos == self.history_count) {
+                        self.cmd_len = 0;
+                    } else {
+                        const n = self.history_lens[self.history_pos];
+                        self.cmd_len = n;
+                        @memcpy(self.cmd[0..n], self.history[self.history_pos][0..n]);
+                    }
+                }
             },
             .escape => {
                 self.cmd_active = false;
@@ -835,6 +961,10 @@ pub const App = struct {
         }
         if (std.mem.eql(u8, name, "c") or std.mem.eql(u8, name, "continue") or std.mem.eql(u8, name, "run")) {
             self.doContinue() catch |err| self.setStatusFmt("continue failed: {s}", .{@errorName(err)});
+            return;
+        }
+        if (std.mem.eql(u8, name, "line") or std.mem.eql(u8, name, "nl") or std.mem.eql(u8, name, "nextline")) {
+            self.doLineNext() catch |err| self.setStatusFmt("line step failed: {s}", .{@errorName(err)});
             return;
         }
         if (std.mem.eql(u8, name, "n") or std.mem.eql(u8, name, "next")) {
@@ -938,6 +1068,47 @@ pub const App = struct {
             } else {
                 self.setStatus("no source info");
             }
+            return;
+        }
+        if (std.mem.eql(u8, name, "set")) {
+            const key = it.next() orelse {
+                self.setStatus("usage: set follow-exec on|off");
+                return;
+            };
+            const val = it.next() orelse {
+                self.setStatus("usage: set follow-exec on|off");
+                return;
+            };
+            if (std.mem.eql(u8, key, "follow-exec") or std.mem.eql(u8, key, "follow_exec")) {
+                const on = std.mem.eql(u8, val, "on") or std.mem.eql(u8, val, "1") or std.mem.eql(u8, val, "true");
+                self.dbg.setFollowExec(on);
+                self.setStatusFmt("follow-exec {s}", .{if (on) "on" else "off"});
+            } else {
+                self.setStatusFmt("unknown setting: {s}", .{key});
+            }
+            return;
+        }
+        if (std.mem.eql(u8, name, "show")) {
+            const key = it.next() orelse return;
+            if (std.mem.eql(u8, key, "follow-exec")) {
+                self.setStatusFmt("follow-exec {s}", .{if (self.dbg.follow_exec) "on" else "off"});
+            }
+            return;
+        }
+        if (std.mem.eql(u8, name, "save")) {
+            const arg = it.next() orelse {
+                self.setStatus("usage: save <file>");
+                return;
+            };
+            self.saveSession(arg) catch |err| self.setStatusFmt("save failed: {s}", .{@errorName(err)});
+            return;
+        }
+        if (std.mem.eql(u8, name, "load") or std.mem.eql(u8, name, "script")) {
+            const arg = it.next() orelse {
+                self.setStatus("usage: load <file>");
+                return;
+            };
+            self.loadSession(arg) catch |err| self.setStatusFmt("load failed: {s}", .{@errorName(err)});
             return;
         }
         if (std.mem.eql(u8, name, "copy") or std.mem.eql(u8, name, "y")) {
@@ -1214,6 +1385,16 @@ pub const App = struct {
         if (std.mem.startsWith(u8, text, "0x") or std.mem.startsWith(u8, text, "0X")) {
             return std.fmt.parseInt(u64, text[2..], 16) catch null;
         }
+        if (std.mem.lastIndexOfScalar(u8, text, ':')) |colon| {
+            const file = text[0..colon];
+            const line_s = text[colon + 1 ..];
+            if (file.len > 0 and line_s.len > 0 and std.ascii.isDigit(line_s[0])) {
+                const line = std.fmt.parseInt(u32, line_s, 10) catch 0;
+                if (line > 0) {
+                    if (self.modules.addressForLine(file, line)) |addr| return addr;
+                }
+            }
+        }
         if (std.mem.indexOfScalar(u8, text, '+')) |plus| {
             const sym_name = text[0..plus];
             const off_s = text[plus + 1 ..];
@@ -1257,6 +1438,64 @@ pub const App = struct {
         if (std.mem.eql(u8, name, "r15")) return &self.dbg.regs.r15;
         if (std.mem.eql(u8, name, "eflags") or std.mem.eql(u8, name, "rflags")) return &self.dbg.regs.eflags;
         return null;
+    }
+
+    fn saveSession(self: *App, path: []const u8) !void {
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(self.allocator);
+        for (self.dbg.breakpoints.items) |bp| {
+            if (bp.cond) |c| {
+                try appendFmt(&buf, self.allocator, "b 0x{x} if {s}\n", .{ bp.addr, c });
+            } else {
+                try appendFmt(&buf, self.allocator, "b 0x{x}\n", .{bp.addr});
+            }
+            if (!bp.enabled) {
+                for (self.dbg.breakpoints.items, 0..) |cur, idx| {
+                    if (cur.addr == bp.addr) {
+                        try appendFmt(&buf, self.allocator, "bdis {d}\n", .{idx + 1});
+                        break;
+                    }
+                }
+            }
+        }
+        for (self.dbg.watchpoints.items) |wp| {
+            try appendFmt(&buf, self.allocator, "watch 0x{x} {d} {s}\n", .{
+                wp.addr,
+                wp.size,
+                if (wp.kind == .write) "w" else "rw",
+            });
+        }
+
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        if (path.len >= pbuf.len) return error.NameTooLong;
+        @memcpy(pbuf[0..path.len], path);
+        pbuf[path.len] = 0;
+        const z: [*:0]const u8 = @ptrCast(&pbuf);
+        const rc = linux.openat(linux.AT.FDCWD, z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
+        const fd: linux.fd_t = @intCast(rc);
+        defer _ = linux.close(fd);
+        var off: usize = 0;
+        while (off < buf.items.len) {
+            const n = linux.write(fd, buf.items[off..].ptr, buf.items.len - off);
+            if (linux.errno(n) != .SUCCESS or n == 0) return error.WriteFailed;
+            off += n;
+        }
+        self.setStatusFmt("saved {d} entries to {s}", .{ self.dbg.breakpoints.items.len + self.dbg.watchpoints.items.len, path });
+    }
+
+    fn loadSession(self: *App, path: []const u8) !void {
+        const data = try debugger.Debugger.readFileAlloc(self.allocator, path, 16 * 1024 * 1024);
+        defer self.allocator.free(data);
+        var count: usize = 0;
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (trimmed.len == 0 or trimmed[0] == '#') continue;
+            self.executeCommand(trimmed);
+            count += 1;
+        }
+        self.setStatusFmt("loaded {d} commands from {s}", .{ count, path });
     }
 
     fn copyToClipboard(self: *App, addr: u64) void {
@@ -1910,6 +2149,22 @@ pub const App = struct {
         }
     }
 
+    fn readThreadName(self: *App, tid: linux.pid_t, buf: []u8) []const u8 {
+        var pbuf: [80]u8 = @splat(0);
+        const path = std.fmt.bufPrint(pbuf[0..79], "/proc/{d}/task/{d}/comm", .{ self.dbg.pid, tid }) catch return "";
+        pbuf[path.len] = 0;
+        const z: [*:0]const u8 = @ptrCast(&pbuf);
+        const rc = linux.openat(linux.AT.FDCWD, z, .{ .ACCMODE = .RDONLY }, 0);
+        if (linux.errno(rc) != .SUCCESS) return "";
+        const fd: linux.fd_t = @intCast(rc);
+        defer _ = linux.close(fd);
+        const n = linux.read(fd, buf.ptr, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) return "";
+        var text = buf[0..n];
+        while (text.len > 0 and (text[text.len - 1] == '\n' or text[text.len - 1] == '\r')) text = text[0 .. text.len - 1];
+        return text;
+    }
+
     fn drawThreads(self: *App, l: Layout) void {
         const s = &self.screen;
         s.fg(term.Color.gray);
@@ -1932,13 +2187,15 @@ pub const App = struct {
                 .exited => "exited",
             };
 
-            var buf: [160]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "{s}tid {d}  {s}  rip 0x{x}  sig {d}", .{
+            var comm_buf: [64]u8 = @splat(0);
+            const comm = self.readThreadName(t.tid, &comm_buf);
+            var buf: [200]u8 = undefined;
+            const line = std.fmt.bufPrint(&buf, "{s}tid {d}  {s}  rip 0x{x}  {s}", .{
                 if (current) "> " else "  ",
                 t.tid,
                 state_name,
                 t.regs.rip,
-                t.stop_signal,
+                comm,
             }) catch "thread";
             s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
             if (current) s.fg(term.Color.bright_green) else s.fg(term.Color.bright_white);
@@ -2455,6 +2712,12 @@ fn readExePath(allocator: std.mem.Allocator, pid: linux.pid_t) ![:0]u8 {
     const rc = linux.readlink(z, &buf, buf.len);
     if (linux.errno(rc) != .SUCCESS or rc == 0) return error.UnknownProcess;
     return allocator.dupeSentinel(u8, buf[0..rc], 0);
+}
+
+fn appendFmt(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
+    var tmp: [512]u8 = undefined;
+    const s = std.fmt.bufPrint(&tmp, fmt, args) catch return error.NameTooLong;
+    try buf.appendSlice(allocator, s);
 }
 
 fn collectCondition(it: anytype, out: []u8) usize {

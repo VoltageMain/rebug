@@ -77,6 +77,16 @@ pub const Modules = struct {
         self.loadPerf(pid);
     }
 
+    pub fn refreshPerf(self: *Modules, pid: i32) void {
+        self.perf_symbols.clearRetainingCapacity();
+        if (self.perf_data.len > 0) {
+            self.allocator.free(self.perf_data);
+            self.perf_data = &.{};
+        }
+        self.perf_loaded = false;
+        self.loadPerf(pid);
+    }
+
     fn clear(self: *Modules) void {
         for (self.files.items) |*f| {
             if (f.lines) |*lt| lt.deinit();
@@ -275,14 +285,35 @@ pub const Modules = struct {
         return null;
     }
 
-    pub fn location(self: *Modules, addr: u64) ?dwarf.Location {
-        const f = self.fileForAddr(addr) orelse return null;
+    fn ensureLines(self: *Modules, f: *Loaded) void {
         if (!f.lines_tried) {
             f.lines_tried = true;
-            if (f.elf) |e| {
-                f.lines = dwarf.parse(self.allocator, e) catch null;
+            if (f.elf) |e| f.lines = dwarf.parse(self.allocator, e) catch null;
+        }
+    }
+
+    pub fn addressForLine(self: *Modules, path: []const u8, line: u32) ?u64 {
+        for (self.files.items) |*f| {
+            self.ensureLines(f);
+            if (f.lines) |*lt| {
+                if (lt.addressForLine(path, line)) |off| return f.base + off;
             }
         }
+        return null;
+    }
+
+    pub fn nextLine(self: *Modules, addr: u64) ?u64 {
+        const f = self.fileForAddr(addr) orelse return null;
+        self.ensureLines(f);
+        if (f.lines) |*lt| {
+            if (lt.nextLineAddress(addr - f.base)) |off| return f.base + off;
+        }
+        return null;
+    }
+
+    pub fn location(self: *Modules, addr: u64) ?dwarf.Location {
+        const f = self.fileForAddr(addr) orelse return null;
+        self.ensureLines(f);
         if (f.lines) |*lt| return lt.lookup(addr - f.base);
         return null;
     }

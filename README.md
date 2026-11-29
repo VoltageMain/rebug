@@ -9,7 +9,7 @@ and parses ELF64 files without external dependencies.
 
 ## Status
 
-Development snapshot (`0.3.0`). Expect rough edges and an evolving interface.
+Development snapshot (`0.4.0`). Expect rough edges and an evolving interface.
 
 ## Features
 
@@ -21,7 +21,8 @@ Development snapshot (`0.3.0`). Expect rough edges and an evolving interface.
 - Step, next, until, finish, continue and counted stepping
 - Async continue with `Ctrl-C` interrupt
 - Call-stack unwinding through `.eh_frame` CFI/FDE
-- DWARF `.debug_line` source locations and a source pane
+- DWARF `.debug_line` source locations, source pane and source-line stepping
+- Source breakpoints by `file:line` and `b <file>:<line>`
 - ELF64 symbols from the main binary and all loaded modules (`.dynsym` / `.symtab`)
 - Java/Minecraft JIT symbols from `/tmp/perf-<pid>.map`
 - Memory-map, module, thread, vector (XMM/YMM), patch and console panes
@@ -32,6 +33,8 @@ Development snapshot (`0.3.0`). Expect rough edges and an evolving interface.
 - Target output captured in a console pane
 - Batch/script mode (`--batch`, `-ex`, `-x`) for reproducible sessions and CI
 - Restart with breakpoints and watchpoints preserved
+- Follow-exec for launchers and self-exec programs, with image/module refresh
+- Session save/load, command history and thread names
 - OSC 52 clipboard copy of an address
 
 ## Build
@@ -108,6 +111,7 @@ resolved from `/proc/<pid>/maps` and their ELF dynamic symbols automatically.
 | `S` | call stack and annotated raw stack |
 | `M` | memory map pane |
 | `P` | patch history pane |
+| `L` | step to next source line |
 | `R` | restart spawned program |
 | `B` | breakpoints and watchpoints pane |
 | `r` | reset view to current instruction |
@@ -119,7 +123,7 @@ While the program is running, `Ctrl-C` interrupts it.
 
 ```
 g <addr|symbol>        go to address or symbol
-b [addr] [if expr]     toggle a breakpoint, optionally conditional
+b [addr|file:line] [if expr]  toggle a breakpoint, optionally conditional
 cond <addr> <expr>     set a breakpoint condition
 bdel <n>               delete breakpoint by list number
 ben|bdis <n>           enable / disable breakpoint by list number
@@ -136,6 +140,12 @@ find <hex|??>          search readable memory for a byte pattern
 reg <name> <value>     set a register
 s [count]              single step (optionally N times)
 n | next               step over
+line | nl | nextline   step to next source line
+threads                list threads and names
+set follow-exec on|off follow exec events
+show follow-exec       show setting
+save <file>            save breakpoints/watchpoints
+load <file>            load commands from a file
 u | until [addr]       run until cursor or address
 f | finish             run until return
 c | continue           continue execution
@@ -171,7 +181,7 @@ src/disasm.zig     x86-64 instruction decoder and Intel-syntax formatter
 - x86-64 Linux only
 - Software breakpoints and x86 debug-register watchpoints only
 - DWARF source pane is read-only; no source-level stepping yet
-- Follow-fork memory access is not implemented
+- Follow-fork memory access is not implemented (follow-exec is supported)
 - No core-dump loading yet
 - Inferior stdin is connected to `/dev/null`
 

@@ -147,6 +147,14 @@ fn execute(ctx: *Ctx, line: []const u8) !void {
         try doNext(ctx);
         return;
     }
+    if (eql(name, "line") or eql(name, "nl") or eql(name, "nextline")) {
+        if (ctx.modules.nextLine(ctx.dbg.regs.rip)) |addr| {
+            try runTo(ctx, addr);
+        } else {
+            try doNext(ctx);
+        }
+        return;
+    }
     if (eql(name, "f") or eql(name, "finish")) {
         try doFinish(ctx);
         return;
@@ -167,6 +175,16 @@ fn execute(ctx: *Ctx, line: []const u8) !void {
         } else {
             try runTo(ctx, addr);
         }
+        return;
+    }
+    if (eql(name, "g") or eql(name, "goto") or eql(name, "seek")) {
+        const addr_s = it.next() orelse return;
+        const addr = parseAddress(ctx, addr_s) orelse {
+            Out.print("unknown address: {s}\n", .{addr_s});
+            ctx.had_error = true;
+            return;
+        };
+        Out.print("0x{x}\n", .{addr});
         return;
     }
     if (eql(name, "b") or eql(name, "break")) {
@@ -226,6 +244,27 @@ fn execute(ctx: *Ctx, line: []const u8) !void {
         try ctx.dbg.removeWatchpoint(idx);
         return;
     }
+    if (eql(name, "threads") or eql(name, "thr")) {
+        for (ctx.dbg.threads.items) |t| {
+            var comm_buf: [64]u8 = @splat(0);
+            const comm = readThreadName(ctx.dbg.pid, t.tid, &comm_buf);
+            const state_name: []const u8 = switch (t.state) {
+                .stopped => "stopped",
+                .running => "running",
+                .exited => "exited",
+            };
+            Out.print("tid {d} {s} rip 0x{x} {s}\n", .{ t.tid, state_name, t.regs.rip, comm });
+        }
+        return;
+    }
+    if (eql(name, "where")) {
+        if (ctx.modules.location(ctx.dbg.regs.rip)) |loc| {
+            Out.print("{s}:{d}\n", .{ loc.path, loc.line });
+        } else {
+            Out.print("no source info\n", .{});
+        }
+        return;
+    }
     if (eql(name, "regs") or eql(name, "info registers")) {
         printRegs(ctx);
         return;
@@ -280,12 +319,67 @@ fn describeReason(ctx: *Ctx, reason: debugger.StopReason) void {
     switch (reason) {
         .breakpoint => |addr| Out.print("breakpoint at 0x{x}\n", .{addr}),
         .watchpoint => |addr| Out.print("watchpoint at 0x{x}\n", .{addr}),
+        .exec => {
+            refreshAfterExec(ctx);
+            Out.print("exec stopped at 0x{x}\n", .{ctx.dbg.regs.rip});
+        },
         .step => Out.print("stopped at 0x{x}\n", .{ctx.dbg.regs.rip}),
         .signal => |sig| Out.print("signal {d} at 0x{x}\n", .{ sig, ctx.dbg.regs.rip }),
         .exited => |code| Out.print("exited with code {d}\n", .{code}),
         .signalled => |sig| Out.print("terminated by signal {d}\n", .{sig}),
         .none => describe(ctx),
     }
+}
+
+fn refreshAfterExec(ctx: *Ctx) void {
+    const SavedBp = struct { addr: u64, enabled: bool, cond: ?[]u8 };
+    var saved = std.ArrayList(SavedBp).empty;
+    defer {
+        for (saved.items) |bp| if (bp.cond) |c| ctx.allocator.free(c);
+        saved.deinit(ctx.allocator);
+    }
+    for (ctx.dbg.breakpoints.items) |bp| {
+        const cond = if (bp.cond) |c| ctx.allocator.dupe(u8, c) catch null else null;
+        saved.append(ctx.allocator, .{ .addr = bp.addr, .enabled = bp.enabled, .cond = cond }) catch {};
+    }
+
+    if (readExePath(ctx.allocator, ctx.dbg.pid)) |new_path| {
+        if (!std.mem.eql(u8, new_path, ctx.path)) {
+            if (ctx.owns_path) ctx.allocator.free(ctx.path);
+            ctx.path = new_path;
+            ctx.owns_path = true;
+        } else {
+            ctx.allocator.free(new_path);
+        }
+    } else |_| {}
+
+    const data = debugger.Debugger.readFileAlloc(ctx.allocator, ctx.path, 512 * 1024 * 1024) catch return;
+    const elf = elfmod.Elf.init(ctx.allocator, data) catch {
+        ctx.allocator.free(data);
+        return;
+    };
+
+    ctx.elf.deinit(ctx.allocator);
+    ctx.allocator.free(ctx.data);
+    ctx.data = data;
+    ctx.elf = elf;
+    ctx.base = findBase(ctx) orelse 0;
+    ctx.modules.refresh(ctx.dbg.pid) catch {};
+
+    ctx.dbg.clearBreakpoints(ctx.allocator);
+    for (saved.items) |bp| {
+        _ = ctx.dbg.toggleBreakpoint(ctx.allocator, bp.addr) catch continue;
+        if (bp.cond) |c| _ = ctx.dbg.setBreakpointCondition(ctx.allocator, bp.addr, c) catch {};
+        if (!bp.enabled) {
+            for (ctx.dbg.breakpoints.items, 0..) |cur, idx| {
+                if (cur.addr == bp.addr) {
+                    ctx.dbg.setBreakpointEnabled(idx, false) catch {};
+                    break;
+                }
+            }
+        }
+    }
+    ctx.dbg.reapplyWatchpoints() catch {};
 }
 
 fn runTo(ctx: *Ctx, addr: u64) !void {
@@ -332,6 +426,22 @@ fn doFinish(ctx: *Ctx) !void {
     }
     const ret = std.mem.readInt(u64, raw[0..8], .little);
     try runTo(ctx, ret);
+}
+
+fn readThreadName(pid: linux.pid_t, tid: linux.pid_t, buf: []u8) []const u8 {
+    var pbuf: [80]u8 = @splat(0);
+    const path = std.fmt.bufPrint(pbuf[0..79], "/proc/{d}/task/{d}/comm", .{ pid, tid }) catch return "";
+    pbuf[path.len] = 0;
+    const z: [*:0]const u8 = @ptrCast(&pbuf);
+    const rc = linux.openat(linux.AT.FDCWD, z, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(rc) != .SUCCESS) return "";
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    const n = linux.read(fd, buf.ptr, buf.len);
+    if (linux.errno(n) != .SUCCESS or n == 0) return "";
+    var text = buf[0..n];
+    while (text.len > 0 and (text[text.len - 1] == '\n' or text[text.len - 1] == '\r')) text = text[0 .. text.len - 1];
+    return text;
 }
 
 fn printRegs(ctx: *Ctx) void {
@@ -428,6 +538,16 @@ fn parseAddress(ctx: *Ctx, text_in: []const u8) ?u64 {
 
     if (std.mem.startsWith(u8, text, "0x") or std.mem.startsWith(u8, text, "0X")) {
         return std.fmt.parseInt(u64, text[2..], 16) catch null;
+    }
+    if (std.mem.lastIndexOfScalar(u8, text, ':')) |colon| {
+        const file = text[0..colon];
+        const line_s = text[colon + 1 ..];
+        if (file.len > 0 and line_s.len > 0 and std.ascii.isDigit(line_s[0])) {
+            const line = std.fmt.parseInt(u32, line_s, 10) catch 0;
+            if (line > 0) {
+                if (ctx.modules.addressForLine(file, line)) |addr| return addr;
+            }
+        }
     }
     if (std.mem.indexOfScalar(u8, text, '+')) |plus| {
         const sym = text[0..plus];

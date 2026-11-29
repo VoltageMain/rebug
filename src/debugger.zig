@@ -106,6 +106,7 @@ pub const StopReason = union(enum) {
     breakpoint: u64,
     watchpoint: u64,
     step,
+    exec,
     signal: u8,
     exited: u8,
     signalled: u8,
@@ -144,6 +145,7 @@ pub const Debugger = struct {
     pending_hit: ?u64 = null,
     stepping: bool = false,
     last_reason: StopReason = .none,
+    follow_exec: bool = true,
 
     pub fn init(allocator: std.mem.Allocator) Debugger {
         return .{ .allocator = allocator };
@@ -271,6 +273,14 @@ pub const Debugger = struct {
         self.tid = -1;
     }
 
+    pub fn reopenMem(self: *Debugger) void {
+        if (self.mem_fd >= 0) {
+            _ = linux.close(self.mem_fd);
+            self.mem_fd = -1;
+        }
+        self.openMem();
+    }
+
     fn openMem(self: *Debugger) void {
         var buf: [64]u8 = @splat(0);
         const path = std.fmt.bufPrint(buf[0..63], "/proc/{d}/mem", .{self.pid}) catch return;
@@ -283,6 +293,24 @@ pub const Debugger = struct {
         }
         const rc2 = linux.openat(linux.AT.FDCWD, z, .{ .ACCMODE = .RDONLY }, 0);
         if (linux.errno(rc2) == .SUCCESS) self.mem_fd = @intCast(rc2);
+    }
+
+    pub fn setFollowExec(self: *Debugger, on: bool) void {
+        self.follow_exec = on;
+    }
+
+    pub fn clearBreakpoints(self: *Debugger, allocator: std.mem.Allocator) void {
+        for (self.breakpoints.items) |bp| {
+            if (bp.cond) |c| allocator.free(c);
+        }
+        self.breakpoints.clearRetainingCapacity();
+        self.pending_hit = null;
+        for (self.threads.items) |*t| t.pending_hit = null;
+    }
+
+    pub fn reapplyWatchpoints(self: *Debugger) !void {
+        if (self.watchpoints.items.len == 0) return;
+        try self.applyWatchpoints();
     }
 
     pub fn findThread(self: *Debugger, tid: linux.pid_t) ?*Thread {
@@ -432,7 +460,13 @@ pub const Debugger = struct {
         const t = self.findThread(tid) orelse return .running;
 
         if (t.state == .exited) {
-            if (tid == self.pid) return .done;
+            if (tid == self.pid) {
+                self.last_reason = switch (self.state) {
+                    .signalled => .{ .signalled = self.term_signal },
+                    else => .{ .exited = self.exit_code },
+                };
+                return .done;
+            }
             return .running;
         }
 
@@ -459,9 +493,25 @@ pub const Debugger = struct {
         }
 
         if (event == linux.PTRACE.EVENT.EXEC) {
-            _ = linux.ptrace(linux.PTRACE.CONT, tid, 0, 0, 0);
-            self.markRunning(tid);
-            return .running;
+            if (!self.follow_exec) {
+                _ = linux.ptrace(linux.PTRACE.CONT, tid, 0, 0, 0);
+                self.markRunning(tid);
+                return .running;
+            }
+            self.threads.clearRetainingCapacity();
+            const nt = try self.ensureThread(tid);
+            const gr = linux.ptrace(linux.PTRACE.GETREGS, tid, 0, @intFromPtr(&nt.regs), 0);
+            if (linux.errno(gr) != .SUCCESS) return Error.PtraceFailed;
+            const fr = linux.ptrace(linux.PTRACE.GETFPREGS, tid, 0, @intFromPtr(&nt.fp), 0);
+            if (linux.errno(fr) != .SUCCESS) nt.fp = std.mem.zeroes(FpRegs);
+            nt.state = .stopped;
+            self.reopenMem();
+            self.loadThread(tid);
+            self.pending_hit = null;
+            self.stepping = false;
+            self.state = .stopped;
+            self.last_reason = .exec;
+            return .done;
         }
 
         if (t.stop_signal != @intFromEnum(linux.SIG.TRAP) and isTransparent(t.stop_signal)) {
