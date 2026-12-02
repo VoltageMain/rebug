@@ -9,7 +9,7 @@ and parses ELF64 files without external dependencies.
 
 ## Status
 
-Development snapshot (`0.5.0`). Expect rough edges and an evolving interface.
+Development snapshot (`0.6.0`). Expect rough edges and an evolving interface.
 
 ## Features
 
@@ -38,6 +38,7 @@ Development snapshot (`0.5.0`). Expect rough edges and an evolving interface.
 - Thread switching (`thread <tid|index>`) with per-thread registers/stacks
 - Cross-reference search (`xref <addr|symbol>`) with an xref pane
 - Session save/load, command history and thread names
+- Plain line-based CLI/REPL mode (`--cli`) for scripts, CI and AI agents
 - OSC 52 clipboard copy of an address
 
 ## Build
@@ -52,6 +53,12 @@ Run the test suite:
 
 ```sh
 zig build test
+```
+
+Plain CLI smoke test:
+
+```sh
+printf 'b main\nrun\nbt\nquit\n' | rebug --cli ./program
 ```
 
 ## Usage
@@ -73,6 +80,20 @@ Java / Minecraft mode (enables JIT symbol loading and the Java methods pane):
 ```sh
 rebug --minecraft -p <pid>
 rebug --java -p <pid>
+```
+
+Plain terminal / REPL mode (no TUI, no ANSI alternate screen):
+
+```sh
+rebug --cli /path/to/program
+rebug --cli -p <pid>
+```
+
+When stdin is not a TTY, prompts and the banner are suppressed, so the mode is
+safe for piping and AI agents:
+
+```sh
+printf 'b main\nrun\nregs\nbt\nwhere\nquit\n' | rebug --cli /path/to/program
 ```
 
 Batch mode:
@@ -123,6 +144,14 @@ resolved from `/proc/<pid>/maps` and their ELF dynamic symbols automatically.
 | `q` | quit |
 
 While the program is running, `Ctrl-C` interrupts it.
+
+### CLI commands
+
+The plain CLI supports the same commands as batch mode plus text output helpers:
+`help`, `info`, `modules`, `maps`, `breakpoints`, `disasm <addr> [count]`,
+`console`, `set follow-exec on|off`, and `show follow-exec`.
+
+Target output is captured in CLI mode and can be printed with `console`.
 
 ### Commands
 

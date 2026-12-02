@@ -5,7 +5,7 @@ const App = @import("app.zig").App;
 const batch = @import("batch.zig");
 const debugger = @import("debugger.zig");
 
-const version = "0.5.0";
+const version = "0.6.0";
 
 pub fn main(init: std.process.Init.Minimal) !void {
     if (builtin.cpu.arch != .x86_64) @compileError("rebug currently supports x86_64 Linux only");
@@ -23,6 +23,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var java_mode = false;
     var minecraft = false;
     var batch_mode = false;
+    var cli_mode = false;
     var target_index: ?usize = null;
 
     var commands = std.ArrayList([]const u8).empty;
@@ -46,6 +47,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
         if (std.mem.eql(u8, arg, "--batch")) {
             batch_mode = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--cli") or std.mem.eql(u8, arg, "--repl") or
+            std.mem.eql(u8, arg, "--plain") or std.mem.eql(u8, arg, "--no-tui"))
+        {
+            cli_mode = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "-ex") or std.mem.eql(u8, arg, "--ex")) {
@@ -139,6 +146,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
         argv = @ptrCast(argv_list.items.ptr);
     }
 
+    if (cli_mode) {
+        const code = batch.repl(allocator, resolved, attach_pid, argv, envp, commands.items) catch |err| {
+            std.debug.print("rebug: cli error: {s}\n", .{@errorName(err)});
+            if (resolved) |r| allocator.free(r);
+            return err;
+        };
+        if (resolved) |r| allocator.free(r);
+        if (code != 0) return error.CliFailed;
+        return;
+    }
+
     if (batch_mode) {
         const code = batch.run(allocator, resolved, attach_pid, argv, envp, commands.items) catch |err| {
             std.debug.print("rebug: batch error: {s}\n", .{@errorName(err)});
@@ -212,9 +230,11 @@ fn printUsage() void {
         \\rebug {s} - x64dbg-inspired TUI debugger for Linux
         \\
         \\usage: rebug <program> [args...]
+        \\       rebug --cli <program| -p pid>   plain line-based REPL
         \\       rebug -p <pid> [--java] [--minecraft]
         \\
         \\options:
+        \\  --cli, --repl, --plain     line-based terminal mode (no TUI)
         \\  -p, --pid, --attach <pid>  attach to a running process
         \\  --java                     enable Java JIT symbol mode (perf map)
         \\  --minecraft                Java mode tuned for Minecraft

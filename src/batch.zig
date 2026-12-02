@@ -1,5 +1,6 @@
 const std = @import("std");
 const linux = std.os.linux;
+const posix = std.posix;
 const debugger = @import("debugger.zig");
 const elfmod = @import("elf.zig");
 const modulesmod = @import("modules.zig");
@@ -34,8 +35,16 @@ const Ctx = struct {
     modules: modulesmod.Modules,
     had_error: bool = false,
     quit: bool = false,
+    capture: bool = false,
+    out_fd: linux.fd_t = -1,
+    console: [8192]u8 = @splat(0),
+    console_len: usize = 0,
 
     fn deinit(self: *Ctx) void {
+        if (self.out_fd >= 0) {
+            _ = linux.close(self.out_fd);
+            self.out_fd = -1;
+        }
         self.modules.deinit();
         self.dbg.deinit(self.allocator);
         self.elf.deinit(self.allocator);
@@ -52,6 +61,78 @@ pub fn run(
     envp: [*:null]const ?[*:0]const u8,
     commands: []const []const u8,
 ) !u8 {
+    var ctx = try setup(allocator, target, attach_pid, argv, envp, false);
+    defer ctx.deinit();
+
+    for (commands) |cmd_line| {
+        const line = std.mem.trim(u8, cmd_line, " \t\r\n");
+        if (line.len == 0 or line[0] == '#') continue;
+        execute(&ctx, line) catch |err| {
+            Out.print("error: {s}\n", .{@errorName(err)});
+            ctx.had_error = true;
+        };
+        if (ctx.quit) break;
+    }
+
+    if (ctx.dbg.pid > 0) ctx.dbg.kill();
+    return if (ctx.had_error) 1 else 0;
+}
+
+pub fn repl(
+    allocator: std.mem.Allocator,
+    target: ?[:0]const u8,
+    attach_pid: ?linux.pid_t,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]const u8,
+    initial: []const []const u8,
+) !u8 {
+    var ctx = try setup(allocator, target, attach_pid, argv, envp, true);
+    defer ctx.deinit();
+
+    for (initial) |cmd_line| {
+        const line = std.mem.trim(u8, cmd_line, " \t\r\n");
+        if (line.len == 0 or line[0] == '#') continue;
+        execute(&ctx, line) catch |err| {
+            Out.print("error: {s}\n", .{@errorName(err)});
+            ctx.had_error = true;
+        };
+        if (ctx.quit) break;
+    }
+
+    const is_tty = blk: {
+        _ = posix.tcgetattr(linux.STDIN_FILENO) catch break :blk false;
+        break :blk true;
+    };
+
+    if (!ctx.quit and is_tty) {
+        Out.print("rebug cli (pid {d}); type help for commands\n", .{ctx.dbg.pid});
+    }
+
+    var line_buf: [1024]u8 = undefined;
+    while (!ctx.quit) {
+        pumpOutput(&ctx);
+        if (is_tty) Out.print("rebug> ", .{});
+        const line = readLine(&line_buf) orelse break;
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) continue;
+        execute(&ctx, trimmed) catch |err| {
+            Out.print("error: {s}\n", .{@errorName(err)});
+            ctx.had_error = true;
+        };
+    }
+
+    if (ctx.dbg.pid > 0) ctx.dbg.kill();
+    return if (ctx.had_error) 1 else 0;
+}
+
+fn setup(
+    allocator: std.mem.Allocator,
+    target: ?[:0]const u8,
+    attach_pid: ?linux.pid_t,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]const u8,
+    capture: bool,
+) !Ctx {
     var path: [:0]const u8 = undefined;
     if (attach_pid) |pid| {
         path = try readExePath(allocator, pid);
@@ -68,10 +149,30 @@ pub fn run(
     var dbg = debugger.Debugger.init(allocator);
     errdefer dbg.deinit(allocator);
 
+    var pipe_fds = [2]linux.fd_t{ -1, -1 };
+    errdefer {
+        if (pipe_fds[0] >= 0) _ = linux.close(pipe_fds[0]);
+        if (pipe_fds[1] >= 0) _ = linux.close(pipe_fds[1]);
+    }
+
+    if (capture and attach_pid == null) {
+        if (linux.errno(linux.pipe(&pipe_fds)) == .SUCCESS) {
+            const fl = linux.fcntl(pipe_fds[0], linux.F.GETFL, 0);
+            if (linux.errno(fl) == .SUCCESS) {
+                const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
+                _ = linux.fcntl(pipe_fds[0], linux.F.SETFL, fl | nonblock);
+            }
+        }
+    }
+
     if (attach_pid) |pid| {
         try dbg.attach(allocator, pid);
     } else {
-        try dbg.spawn(path.ptr, argv, envp, -1);
+        try dbg.spawn(path.ptr, argv, envp, pipe_fds[1]);
+        if (pipe_fds[1] >= 0) {
+            _ = linux.close(pipe_fds[1]);
+            pipe_fds[1] = -1;
+        }
     }
 
     var ctx = Ctx{
@@ -83,8 +184,10 @@ pub fn run(
         .owns_path = attach_pid != null,
         .base = 0,
         .modules = modulesmod.Modules.init(allocator),
+        .capture = capture,
+        .out_fd = pipe_fds[0],
     };
-    defer ctx.deinit();
+    pipe_fds[0] = -1;
 
     ctx.base = findBase(&ctx) orelse 0;
     const entry = ctx.base + ctx.elf.entry;
@@ -101,23 +204,63 @@ pub fn run(
     }
 
     ctx.modules.refresh(ctx.dbg.pid) catch {};
+    if (ctx.dbg.state != .stopped) describe(&ctx);
+    return ctx;
+}
 
-    if (ctx.dbg.state != .stopped) {
-        describe(&ctx);
+fn readLine(buf: []u8) ?[]const u8 {
+    var len: usize = 0;
+    while (true) {
+        var b: [1]u8 = undefined;
+        const n = linux.read(linux.STDIN_FILENO, &b, 1);
+        if (linux.errno(n) != .SUCCESS) return null;
+        if (n == 0) {
+            if (len == 0) return null;
+            break;
+        }
+        if (b[0] == '\n') break;
+        if (b[0] == '\r') continue;
+        if (len < buf.len) {
+            buf[len] = b[0];
+            len += 1;
+        }
     }
+    return buf[0..len];
+}
 
-    for (commands) |cmd_line| {
-        const line = std.mem.trim(u8, cmd_line, " \t\r\n");
-        if (line.len == 0 or line[0] == '#') continue;
-        execute(&ctx, line) catch |err| {
-            Out.print("error: {s}\n", .{@errorName(err)});
-            ctx.had_error = true;
-        };
-        if (ctx.quit) break;
+fn pumpOutput(ctx: *Ctx) void {
+    if (ctx.out_fd < 0) return;
+    var buf: [1024]u8 = undefined;
+    while (true) {
+        const rc = linux.read(ctx.out_fd, &buf, buf.len);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+        const n: usize = rc;
+        if (n >= ctx.console.len) {
+            @memcpy(ctx.console[0..], buf[n - ctx.console.len .. n]);
+            ctx.console_len = ctx.console.len;
+            continue;
+        }
+        if (ctx.console_len + n > ctx.console.len) {
+            const drop = ctx.console_len + n - ctx.console.len;
+            const keep = ctx.console_len - drop;
+            std.mem.copyForwards(u8, ctx.console[0..keep], ctx.console[drop..ctx.console_len]);
+            ctx.console_len = keep;
+        }
+        @memcpy(ctx.console[ctx.console_len..][0..n], buf[0..n]);
+        ctx.console_len += n;
     }
+}
 
-    if (ctx.dbg.pid > 0) ctx.dbg.kill();
-    return if (ctx.had_error) 1 else 0;
+fn contInteractive(ctx: *Ctx) !debugger.StopReason {
+    try ctx.dbg.resumeAsync(0);
+    while (true) {
+        pumpOutput(ctx);
+        const res = try ctx.dbg.pollStop();
+        if (res == .done) break;
+        var fds = [_]linux.pollfd{.{ .fd = -1, .events = 0 }};
+        _ = linux.poll(&fds, 1, 20);
+    }
+    return ctx.dbg.stopReason();
 }
 
 fn execute(ctx: *Ctx, line: []const u8) !void {
@@ -128,8 +271,17 @@ fn execute(ctx: *Ctx, line: []const u8) !void {
         ctx.quit = true;
         return;
     }
+    if (eql(name, "help") or eql(name, "?")) {
+        Out.print(
+            "commands: g b cond bdel ben bdis watch unwatch x patch reg find xref\n" ++
+                "          s n line sline u f c run bt regs where threads thread\n" ++
+                "          modules maps breakpoints console info set show save quit\n",
+            .{},
+        );
+        return;
+    }
     if (eql(name, "c") or eql(name, "continue") or eql(name, "run")) {
-        const reason = try ctx.dbg.cont();
+        const reason = if (ctx.capture) try contInteractive(ctx) else try ctx.dbg.cont();
         describeReason(ctx, reason);
         return;
     }
@@ -153,6 +305,10 @@ fn execute(ctx: *Ctx, line: []const u8) !void {
         } else {
             try doNext(ctx);
         }
+        return;
+    }
+    if (eql(name, "sline") or eql(name, "step-line") or eql(name, "stepline")) {
+        try doLineStep(ctx);
         return;
     }
     if (eql(name, "f") or eql(name, "finish")) {
@@ -292,6 +448,82 @@ fn execute(ctx: *Ctx, line: []const u8) !void {
         printRegs(ctx);
         return;
     }
+    if (eql(name, "info") or eql(name, "pid") or eql(name, "state")) {
+        printInfo(ctx);
+        return;
+    }
+    if (eql(name, "modules") or eql(name, "mods")) {
+        Out.print("{d} module(s), {d} JIT symbol(s)\n", .{ ctx.modules.fileCount(), ctx.modules.perf_symbols.items.len });
+        for (ctx.modules.files.items) |f| {
+            Out.print("0x{x:0>16} {s}\n", .{ f.base, f.path });
+        }
+        return;
+    }
+    if (eql(name, "maps") or eql(name, "map")) {
+        for (ctx.modules.all_ranges.items) |r| {
+            var perms: [3]u8 = .{ '-', '-', '-' };
+            if ((r.perms & 1) != 0) perms[0] = 'r';
+            if ((r.perms & 2) != 0) perms[1] = 'w';
+            if ((r.perms & 4) != 0) perms[2] = 'x';
+            Out.print("0x{x:0>12}-0x{x:0>12} {s} {s}\n", .{ r.start, r.end, perms[0..3], r.path });
+        }
+        return;
+    }
+    if (eql(name, "breakpoints") or eql(name, "bl")) {
+        for (ctx.dbg.breakpoints.items, 0..) |bp, i| {
+            const cond = if (bp.cond) |c| c else "";
+            Out.print("{d} 0x{x} {s} hits {d} {s}{s}\n", .{
+                i + 1,
+                bp.addr,
+                if (bp.enabled) "on" else "off",
+                bp.hits,
+                if (cond.len > 0) "if " else "",
+                cond,
+            });
+        }
+        for (ctx.dbg.watchpoints.items) |wp| {
+            Out.print("dr{d} 0x{x} size {d} {s}\n", .{
+                wp.index,
+                wp.addr,
+                wp.size,
+                if (wp.kind == .write) "write" else "read/write",
+            });
+        }
+        return;
+    }
+    if (eql(name, "disasm") or eql(name, "d")) {
+        const addr_s = it.next() orelse return;
+        const addr = parseAddress(ctx, addr_s) orelse return;
+        var count: usize = 10;
+        if (it.next()) |tok| count = std.fmt.parseInt(usize, tok, 10) catch count;
+        printDisasm(ctx, addr, count);
+        return;
+    }
+    if (eql(name, "console")) {
+        pumpOutput(ctx);
+        if (ctx.console_len == 0) {
+            Out.print("(no output)\n", .{});
+        } else {
+            Out.write(ctx.console[0..ctx.console_len]);
+            if (ctx.console[ctx.console_len - 1] != '\n') Out.print("\n", .{});
+        }
+        return;
+    }
+    if (eql(name, "set")) {
+        const key = it.next() orelse return;
+        const val = it.next() orelse return;
+        if (eql(key, "follow-exec") or eql(key, "follow_exec")) {
+            const on = eql(val, "on") or eql(val, "1") or eql(val, "true");
+            ctx.dbg.setFollowExec(on);
+            Out.print("follow-exec {s}\n", .{if (on) "on" else "off"});
+        }
+        return;
+    }
+    if (eql(name, "show")) {
+        const key = it.next() orelse return;
+        if (eql(key, "follow-exec")) Out.print("follow-exec {s}\n", .{if (ctx.dbg.follow_exec) "on" else "off"});
+        return;
+    }
     if (eql(name, "bt") or eql(name, "backtrace")) {
         printBacktrace(ctx);
         return;
@@ -360,6 +592,89 @@ fn execute(ctx: *Ctx, line: []const u8) !void {
 
     Out.print("unknown command: {s}\n", .{name});
     ctx.had_error = true;
+}
+
+fn printInfo(ctx: *Ctx) void {
+    const state_name: []const u8 = switch (ctx.dbg.state) {
+        .stopped => "stopped",
+        .running => "running",
+        .exited => "exited",
+        .signalled => "signalled",
+    };
+    Out.print("pid {d} tid {d} threads {d} state {s} rip 0x{x}\n", .{
+        ctx.dbg.pid,
+        ctx.dbg.tid,
+        ctx.dbg.threadCount(),
+        state_name,
+        ctx.dbg.regs.rip,
+    });
+    if (ctx.modules.location(ctx.dbg.regs.rip)) |loc| {
+        Out.print("{s}:{d}\n", .{ loc.path, loc.line });
+    }
+}
+
+fn printDisasm(ctx: *Ctx, addr_in: u64, count: usize) void {
+    var addr = addr_in;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        var bytes: [16]u8 = undefined;
+        const n = ctx.dbg.readMemory(addr, &bytes) catch 0;
+        if (n == 0) break;
+        const insn = disasm.decode(bytes[0..n], addr) catch {
+            Out.print("0x{x:0>16} {x:0>2} db\n", .{ addr, bytes[0] });
+            addr += 1;
+            continue;
+        };
+        var hexbuf: [64]u8 = @splat(0);
+        var hlen: usize = 0;
+        var bi: usize = 0;
+        while (bi < insn.length and bi < 8) : (bi += 1) {
+            const part = std.fmt.bufPrint(hexbuf[hlen..], "{x:0>2} ", .{insn.bytes[bi]}) catch break;
+            hlen += part.len;
+        }
+        if (insn.length > 8) {
+            const part = std.fmt.bufPrint(hexbuf[hlen..], "..", .{}) catch "";
+            hlen += part.len;
+        }
+        Out.print("0x{x:0>16} {s} {s}\n", .{ addr, hexbuf[0..hlen], insn.mnemonic() });
+        addr += insn.length;
+    }
+}
+
+fn doLineStep(ctx: *Ctx) !void {
+    if (ctx.dbg.state != .stopped) {
+        Out.print("process is not running\n", .{});
+        return;
+    }
+    const start = ctx.modules.location(ctx.dbg.regs.rip) orelse {
+        const reason = try ctx.dbg.step();
+        describeReason(ctx, reason);
+        return;
+    };
+    const start_path = start.path;
+    const start_line = start.line;
+
+    var i: usize = 0;
+    while (i < 1000 and ctx.dbg.state == .stopped) : (i += 1) {
+        const reason = try ctx.dbg.step();
+        const changed = switch (reason) {
+            .step => false,
+            else => true,
+        };
+        if (changed) {
+            describeReason(ctx, reason);
+            return;
+        }
+        const loc = ctx.modules.location(ctx.dbg.regs.rip) orelse {
+            describeReason(ctx, .step);
+            return;
+        };
+        if (!std.mem.eql(u8, loc.path, start_path) or loc.line != start_line) {
+            describeReason(ctx, .step);
+            return;
+        }
+    }
+    describeReason(ctx, .step);
 }
 
 fn describe(ctx: *Ctx) void {
@@ -446,7 +761,7 @@ fn runTo(ctx: *Ctx, addr: u64) !void {
         _ = try ctx.dbg.toggleBreakpoint(ctx.allocator, addr);
         added = true;
     }
-    const reason = try ctx.dbg.cont();
+    const reason = if (ctx.capture) try contInteractive(ctx) else try ctx.dbg.cont();
     if (added) ctx.dbg.removeBreakpoint(addr) catch {};
     describeReason(ctx, reason);
 }
