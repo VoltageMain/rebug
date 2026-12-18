@@ -77,6 +77,14 @@ pub const Modules = struct {
         self.loadPerf(pid);
     }
 
+    pub fn refreshFromMapsText(self: *Modules, maps_text: []const u8, pid: i32) !void {
+        self.clear();
+        const copy = try self.allocator.dupe(u8, maps_text);
+        self.maps_data = copy;
+        try self.parseMaps(self.maps_data);
+        self.loadPerf(pid);
+    }
+
     pub fn refreshPerf(self: *Modules, pid: i32) void {
         self.perf_symbols.clearRetainingCapacity();
         if (self.perf_data.len > 0) {
@@ -114,8 +122,10 @@ pub const Modules = struct {
         const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/maps", .{pid}) catch return error.NameTooLong;
         const maps = try debugger.Debugger.readFileAlloc(self.allocator, path, 32 * 1024 * 1024);
         self.maps_data = maps;
-        const maps_slice = self.maps_data;
+        try self.parseMaps(self.maps_data);
+    }
 
+    fn parseMaps(self: *Modules, maps_slice: []const u8) !void {
         var lines = std.mem.splitScalar(u8, maps_slice, '\n');
         while (lines.next()) |line| {
             if (line.len == 0) continue;

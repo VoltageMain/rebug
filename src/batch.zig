@@ -57,11 +57,12 @@ pub fn run(
     allocator: std.mem.Allocator,
     target: ?[:0]const u8,
     attach_pid: ?linux.pid_t,
+    core_path: ?[]const u8,
     argv: [*:null]const ?[*:0]const u8,
     envp: [*:null]const ?[*:0]const u8,
     commands: []const []const u8,
 ) !u8 {
-    var ctx = try setup(allocator, target, attach_pid, argv, envp, false);
+    var ctx = try setup(allocator, target, attach_pid, core_path, argv, envp, false);
     defer ctx.deinit();
 
     for (commands) |cmd_line| {
@@ -82,11 +83,12 @@ pub fn repl(
     allocator: std.mem.Allocator,
     target: ?[:0]const u8,
     attach_pid: ?linux.pid_t,
+    core_path: ?[]const u8,
     argv: [*:null]const ?[*:0]const u8,
     envp: [*:null]const ?[*:0]const u8,
     initial: []const []const u8,
 ) !u8 {
-    var ctx = try setup(allocator, target, attach_pid, argv, envp, true);
+    var ctx = try setup(allocator, target, attach_pid, core_path, argv, envp, true);
     defer ctx.deinit();
 
     for (initial) |cmd_line| {
@@ -129,10 +131,12 @@ fn setup(
     allocator: std.mem.Allocator,
     target: ?[:0]const u8,
     attach_pid: ?linux.pid_t,
+    core_path: ?[]const u8,
     argv: [*:null]const ?[*:0]const u8,
     envp: [*:null]const ?[*:0]const u8,
     capture: bool,
 ) !Ctx {
+    if (core_path) |cp| return setupCore(allocator, cp, target, capture);
     var path: [:0]const u8 = undefined;
     if (attach_pid) |pid| {
         path = try readExePath(allocator, pid);
@@ -208,6 +212,43 @@ fn setup(
     return ctx;
 }
 
+fn setupCore(
+    allocator: std.mem.Allocator,
+    core_path: []const u8,
+    exe_override: ?[:0]const u8,
+    capture: bool,
+) !Ctx {
+    var dbg = debugger.Debugger.init(allocator);
+    errdefer dbg.deinit(allocator);
+
+    const exe_path = try dbg.loadCore(core_path, if (exe_override) |e| e else null);
+    errdefer allocator.free(exe_path);
+
+    const data = try debugger.Debugger.readFileAlloc(allocator, exe_path, 512 * 1024 * 1024);
+    errdefer allocator.free(data);
+    var elf = try elfmod.Elf.init(allocator, data);
+    errdefer elf.deinit(allocator);
+
+    var ctx = Ctx{
+        .allocator = allocator,
+        .dbg = dbg,
+        .elf = elf,
+        .data = data,
+        .path = exe_path,
+        .owns_path = true,
+        .base = 0,
+        .modules = modulesmod.Modules.init(allocator),
+        .capture = capture,
+        .out_fd = -1,
+    };
+    ctx.modules.refreshFromMapsText(dbg.coreMaps(), dbg.pid) catch {};
+    ctx.base = findBase(&ctx) orelse 0;
+    if (capture) {
+        Out.print("core pid {d} tid {d} rip 0x{x} exe {s}\n", .{ ctx.dbg.pid, ctx.dbg.tid, ctx.dbg.regs.rip, ctx.path });
+    }
+    return ctx;
+}
+
 fn readLine(buf: []u8) ?[]const u8 {
     var len: usize = 0;
     while (true) {
@@ -263,9 +304,27 @@ fn contInteractive(ctx: *Ctx) !debugger.StopReason {
     return ctx.dbg.stopReason();
 }
 
+fn isLiveCommand(name: []const u8) bool {
+    const live = [_][]const u8{
+        "c", "continue", "run", "s", "step", "si", "n", "next", "f", "finish",
+        "u", "until", "line", "nl", "nextline", "sline", "step-line", "stepline",
+        "b", "break", "cond", "condition", "watch", "unwatch", "reg", "setreg",
+        "patch", "p", "revert", "undo",
+    };
+    for (live) |cmd| {
+        if (eql(name, cmd)) return true;
+    }
+    return false;
+}
+
 fn execute(ctx: *Ctx, line: []const u8) !void {
     var it = std.mem.tokenizeAny(u8, line, " \t");
     const name = it.next() orelse return;
+
+    if (ctx.dbg.core_mode and isLiveCommand(name)) {
+        Out.print("not available in core mode\n", .{});
+        return;
+    }
 
     if (eql(name, "quit") or eql(name, "q")) {
         ctx.quit = true;
@@ -1121,6 +1180,13 @@ fn eql(a: []const u8, b: []const u8) bool {
 }
 
 fn findBase(ctx: *Ctx) ?u64 {
+    if (ctx.dbg.core_mode) {
+        const name = std.fs.path.basename(ctx.path);
+        for (ctx.modules.files.items) |f| {
+            if (std.mem.eql(u8, std.fs.path.basename(f.path), name)) return f.base;
+        }
+        return 0;
+    }
     if (!ctx.elf.isPie()) return 0;
     var path_buf: [64]u8 = @splat(0);
     const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/maps", .{ctx.dbg.pid}) catch return null;

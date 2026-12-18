@@ -56,6 +56,35 @@ pub const Iovec = extern struct {
     len: usize,
 };
 
+pub const CoreSegment = struct {
+    vaddr: u64,
+    offset: u64,
+    filesz: u64,
+    memsz: u64,
+    perms: u8,
+};
+
+const CoreThread = struct {
+    tid: linux.pid_t,
+    regs: Registers,
+    fp: FpRegs,
+};
+
+const CoreTriple = struct {
+    start: u64,
+    end: u64,
+    off: u64,
+    path: []const u8,
+};
+
+pub const CoreFileMap = struct {
+    start: u64,
+    end: u64,
+    off: u64,
+    path: []u8,
+    fd: linux.fd_t = -1,
+};
+
 pub const Breakpoint = struct {
     addr: u64,
     original: u8,
@@ -147,13 +176,35 @@ pub const Debugger = struct {
     stepping: bool = false,
     last_reason: StopReason = .none,
     follow_exec: bool = true,
+    core_mode: bool = false,
+    core_map_addr: usize = 0,
+    core_map_len: usize = 0,
+    core_segments: []CoreSegment = &.{},
+    core_maps_text: []u8 = &.{},
+    core_xstate: []u8 = &.{},
+    core_files: []CoreFileMap = &.{},
 
     pub fn init(allocator: std.mem.Allocator) Debugger {
         return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *Debugger, allocator: std.mem.Allocator) void {
-        self.detach();
+        if (self.core_mode) {
+            if (self.core_map_addr != 0 and self.core_map_len != 0) {
+                const ptr: [*]const u8 = @ptrFromInt(self.core_map_addr);
+                _ = linux.munmap(ptr, self.core_map_len);
+            }
+            if (self.core_segments.len > 0) allocator.free(self.core_segments);
+            if (self.core_maps_text.len > 0) allocator.free(self.core_maps_text);
+            if (self.core_xstate.len > 0) allocator.free(self.core_xstate);
+            for (self.core_files) |fm| {
+                if (fm.fd >= 0) _ = linux.close(fm.fd);
+                allocator.free(fm.path);
+            }
+            if (self.core_files.len > 0) allocator.free(self.core_files);
+        } else {
+            self.detach();
+        }
         for (self.breakpoints.items) |bp| {
             if (bp.cond) |c| allocator.free(c);
         }
@@ -162,6 +213,320 @@ pub const Debugger = struct {
         self.threads.deinit(allocator);
         self.pending_detach.deinit(allocator);
         self.* = undefined;
+    }
+
+    pub fn coreMaps(self: *Debugger) []const u8 {
+        return self.core_maps_text;
+    }
+
+    pub fn loadCore(self: *Debugger, core_path: []const u8, exe_override: ?[]const u8) ![:0]u8 {
+        const alloc = self.allocator;
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        if (core_path.len >= pbuf.len) return error.NameTooLong;
+        @memcpy(pbuf[0..core_path.len], core_path);
+        pbuf[core_path.len] = 0;
+        const z: [*:0]const u8 = @ptrCast(&pbuf);
+        const rc = linux.openat(linux.AT.FDCWD, z, .{ .ACCMODE = .RDONLY }, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.FileNotFound;
+        const fd: linux.fd_t = @intCast(rc);
+        defer _ = linux.close(fd);
+
+        const size_raw = linux.lseek(fd, 0, linux.SEEK.END);
+        if (linux.errno(size_raw) != .SUCCESS or size_raw == 0) return error.BadCore;
+        _ = linux.lseek(fd, 0, linux.SEEK.SET);
+        const map_len: usize = @intCast(size_raw);
+        const mr = linux.mmap(null, map_len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+        if (linux.errno(mr) != .SUCCESS or mr == 0) return error.BadCore;
+        const map_ptr: [*]const u8 = @ptrFromInt(mr);
+        errdefer _ = linux.munmap(map_ptr, map_len);
+        const bytes = map_ptr[0..map_len];
+
+        if (map_len < 64 or !std.mem.eql(u8, bytes[0..4], "\x7fELF") or bytes[4] != 2 or bytes[5] != 1) return error.BadCore;
+        if ((cu16(bytes, 16) orelse return error.BadCore) != 4) return error.BadCore;
+        if ((cu16(bytes, 18) orelse return error.BadCore) != 62) return error.BadCore;
+
+        const phoff = cu64(bytes, 32) orelse return error.BadCore;
+        const phentsize = cu16(bytes, 54) orelse return error.BadCore;
+        const phnum = cu16(bytes, 56) orelse return error.BadCore;
+
+        var segs = std.ArrayList(CoreSegment).empty;
+        errdefer segs.deinit(alloc);
+        const NoteRange = struct { off: usize, len: usize };
+        var note_ranges: [16]NoteRange = undefined;
+        var note_count: usize = 0;
+
+        var i: u16 = 0;
+        while (i < phnum) : (i += 1) {
+            const off64 = phoff + @as(u64, i) * phentsize;
+            if (off64 + 56 > map_len) break;
+            const off: usize = @intCast(off64);
+            const p_type = cu32(bytes, off) orelse break;
+            const p_flags = cu32(bytes, off + 4) orelse break;
+            const p_offset = cu64(bytes, off + 8) orelse break;
+            const p_vaddr = cu64(bytes, off + 16) orelse break;
+            const p_filesz = cu64(bytes, off + 32) orelse break;
+            const p_memsz = cu64(bytes, off + 40) orelse break;
+            if (p_type == 1) {
+                var perms: u8 = 0;
+                if ((p_flags & 4) != 0) perms |= 1;
+                if ((p_flags & 2) != 0) perms |= 2;
+                if ((p_flags & 1) != 0) perms |= 4;
+                try segs.append(alloc, .{
+                    .vaddr = p_vaddr,
+                    .offset = p_offset,
+                    .filesz = p_filesz,
+                    .memsz = p_memsz,
+                    .perms = perms,
+                });
+            } else if (p_type == 4 and note_count < note_ranges.len) {
+                if (p_offset >= map_len) continue;
+                const noff: usize = @intCast(p_offset);
+                const nlen: usize = @intCast(@min(p_filesz, map_len - noff));
+                note_ranges[note_count] = .{ .off = noff, .len = nlen };
+                note_count += 1;
+            }
+        }
+
+        var statuses = std.ArrayList(CoreThread).empty;
+        defer statuses.deinit(alloc);
+        var fps = std.ArrayList(FpRegs).empty;
+        defer fps.deinit(alloc);
+        var file_note: ?[]const u8 = null;
+        var auxv_note: ?[]const u8 = null;
+        var prpsinfo_note: ?[]const u8 = null;
+        var xstate_slice: ?[]const u8 = null;
+
+        var ni: usize = 0;
+        while (ni < note_count) : (ni += 1) {
+            var pos = note_ranges[ni].off;
+            const end = note_ranges[ni].off + note_ranges[ni].len;
+            while (pos + 12 <= end) {
+                const namesz = cu32(bytes, pos) orelse break;
+                const descsz = cu32(bytes, pos + 4) orelse break;
+                const ntype = cu32(bytes, pos + 8) orelse break;
+                pos += 12;
+                if (pos + namesz > end) break;
+                const name_raw = bytes[pos .. pos + namesz];
+                pos += align4(namesz);
+                if (pos + descsz > end) break;
+                const desc = bytes[pos .. pos + descsz];
+                pos += align4(descsz);
+
+                var nm = name_raw;
+                while (nm.len > 0 and nm[nm.len - 1] == 0) nm = nm[0 .. nm.len - 1];
+
+                if (std.mem.eql(u8, nm, "CORE")) {
+                    switch (ntype) {
+                        1 => {
+                            if (desc.len >= 336) {
+                                var regs: Registers = undefined;
+                                const rb = std.mem.asBytes(&regs);
+                                @memcpy(rb[0..@sizeOf(Registers)], desc[112..][0..@sizeOf(Registers)]);
+                                const tid = cu32(desc, 32) orelse 0;
+                                try statuses.append(alloc, .{
+                                    .tid = @intCast(tid),
+                                    .regs = regs,
+                                    .fp = std.mem.zeroes(FpRegs),
+                                });
+                            }
+                        },
+                        2 => {
+                            if (desc.len >= @sizeOf(FpRegs)) {
+                                var fp: FpRegs = undefined;
+                                @memcpy(std.mem.asBytes(&fp)[0..@sizeOf(FpRegs)], desc[0..@sizeOf(FpRegs)]);
+                                try fps.append(alloc, fp);
+                            }
+                        },
+                        3 => prpsinfo_note = desc,
+                        6 => auxv_note = desc,
+                        0x46494c45 => file_note = desc,
+                        else => {},
+                    }
+                } else if (std.mem.eql(u8, nm, "LINUX") and ntype == 0x202) {
+                    xstate_slice = desc;
+                }
+            }
+        }
+
+        for (statuses.items, 0..) |*st, idx| {
+            if (idx < fps.items.len) st.fp = fps.items[idx];
+        }
+
+        var triples = std.ArrayList(CoreTriple).empty;
+        defer triples.deinit(alloc);
+        if (file_note) |fn_desc| {
+            if (fn_desc.len >= 16) {
+                const count = cu64(fn_desc, 0) orelse 0;
+                var page_size = cu64(fn_desc, 8) orelse 1;
+                if (page_size == 0) page_size = 1;
+                var pos: usize = 16;
+                var k: u64 = 0;
+                while (k < count and pos + 24 <= fn_desc.len) : (k += 1) {
+                    const st = cu64(fn_desc, pos) orelse 0;
+                    const en = cu64(fn_desc, pos + 8) orelse 0;
+                    const ofp = cu64(fn_desc, pos + 16) orelse 0;
+                    pos += 24;
+                    try triples.append(alloc, .{ .start = st, .end = en, .off = ofp * page_size, .path = "" });
+                }
+                for (triples.items) |*tr| {
+                    if (pos >= fn_desc.len) break;
+                    const p0 = pos;
+                    while (pos < fn_desc.len and fn_desc[pos] != 0) pos += 1;
+                    tr.path = fn_desc[p0..pos];
+                    if (pos < fn_desc.len) pos += 1;
+                }
+            }
+        }
+
+        var maps_buf = std.ArrayList(u8).empty;
+        errdefer maps_buf.deinit(alloc);
+
+        for (triples.items) |tr| {
+            var perms: u8 = 0;
+            for (segs.items) |seg| {
+                if (tr.start < seg.vaddr +% seg.memsz and tr.end > seg.vaddr) {
+                    perms = seg.perms;
+                    break;
+                }
+            }
+            var pstr: [3]u8 = .{ '-', '-', '-' };
+            if ((perms & 1) != 0) pstr[0] = 'r';
+            if ((perms & 2) != 0) pstr[1] = 'w';
+            if ((perms & 4) != 0) pstr[2] = 'x';
+            try coreAppendFmt(&maps_buf, alloc, "{x}-{x} {s} {x} 00:00 0 {s}\n", .{
+                tr.start, tr.end, pstr[0..3], tr.off, tr.path,
+            });
+        }
+
+        for (segs.items) |seg| {
+            var covered = false;
+            for (triples.items) |tr| {
+                if (tr.start < seg.vaddr +% seg.memsz and tr.end > seg.vaddr) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (covered) continue;
+            var pstr: [3]u8 = .{ '-', '-', '-' };
+            if ((seg.perms & 1) != 0) pstr[0] = 'r';
+            if ((seg.perms & 2) != 0) pstr[1] = 'w';
+            if ((seg.perms & 4) != 0) pstr[2] = 'x';
+            try coreAppendFmt(&maps_buf, alloc, "{x}-{x} {s} 0 00:00 0 \n", .{
+                seg.vaddr, seg.vaddr +% seg.memsz, pstr[0..3],
+            });
+        }
+
+        var aux_val: ?u64 = null;
+        if (auxv_note) |av| {
+            var pos: usize = 0;
+            var phdr: ?u64 = null;
+            var entry: ?u64 = null;
+            while (pos + 16 <= av.len) : (pos += 16) {
+                const at = cu64(av, pos) orelse break;
+                const val = cu64(av, pos + 8) orelse break;
+                if (at == 0) break;
+                if (at == 3) phdr = val;
+                if (at == 9) entry = val;
+            }
+            if (phdr) |v| aux_val = v;
+            if (aux_val == null) aux_val = entry;
+        }
+
+        var exe_path: ?[]const u8 = null;
+        if (aux_val) |v| {
+            for (triples.items) |tr| {
+                if (v >= tr.start and v < tr.end) {
+                    exe_path = tr.path;
+                    break;
+                }
+            }
+        }
+        if (exe_path == null) {
+            if (prpsinfo_note) |pi| {
+                if (pi.len >= 56) {
+                    const fname_raw = pi[40..56];
+                    var flen: usize = 0;
+                    while (flen < fname_raw.len and fname_raw[flen] != 0) flen += 1;
+                    const fname = fname_raw[0..flen];
+                    for (triples.items) |tr| {
+                        if (std.mem.eql(u8, std.fs.path.basename(tr.path), fname)) {
+                            exe_path = tr.path;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (exe_path == null and triples.items.len > 0) exe_path = triples.items[0].path;
+
+        const chosen_exe = exe_override orelse exe_path orelse return error.BadCore;
+        const exe_ret = try alloc.dupeSentinel(u8, chosen_exe, 0);
+        errdefer alloc.free(exe_ret);
+
+        var xst_owned: []u8 = &.{};
+        if (xstate_slice) |xs| {
+            xst_owned = try alloc.dupe(u8, xs);
+        }
+        errdefer if (xst_owned.len > 0) alloc.free(xst_owned);
+
+        var core_files_list = std.ArrayList(CoreFileMap).empty;
+        errdefer {
+            for (core_files_list.items) |fm| alloc.free(fm.path);
+            core_files_list.deinit(alloc);
+        }
+        for (triples.items) |tr| {
+            if (tr.path.len == 0) continue;
+            const p = try alloc.dupe(u8, tr.path);
+            core_files_list.append(alloc, .{ .start = tr.start, .end = tr.end, .off = tr.off, .path = p }) catch |err| {
+                alloc.free(p);
+                return err;
+            };
+        }
+
+        if (statuses.items.len == 0) return error.BadCore;
+
+        var new_threads = std.ArrayList(Thread).empty;
+        errdefer new_threads.deinit(alloc);
+        for (statuses.items) |st| {
+            try new_threads.append(alloc, .{
+                .tid = st.tid,
+                .regs = st.regs,
+                .fp = st.fp,
+                .state = .stopped,
+            });
+        }
+
+        const owned_segs = try segs.toOwnedSlice(alloc);
+        errdefer alloc.free(owned_segs);
+        const maps_owned = try maps_buf.toOwnedSlice(alloc);
+        errdefer alloc.free(maps_owned);
+        const core_files_owned = try core_files_list.toOwnedSlice(alloc);
+        errdefer {
+            for (core_files_owned) |fm| alloc.free(fm.path);
+            alloc.free(core_files_owned);
+        }
+
+        self.core_mode = true;
+        self.core_map_addr = mr;
+        self.core_map_len = map_len;
+        self.core_segments = owned_segs;
+        self.core_maps_text = maps_owned;
+        self.core_xstate = xst_owned;
+        self.core_files = core_files_owned;
+        self.threads = new_threads;
+        const first = statuses.items[0];
+        var proc_pid: linux.pid_t = first.tid;
+        if (prpsinfo_note) |pi| {
+            if (pi.len >= 28) {
+                const v = cu32(pi, 24) orelse 0;
+                if (v != 0) proc_pid = @intCast(v);
+            }
+        }
+        self.pid = proc_pid;
+        self.state = .stopped;
+        self.last_reason = .none;
+        self.loadThread(first.tid);
+        return exe_ret;
     }
 
     pub fn spawn(
@@ -263,6 +628,7 @@ pub const Debugger = struct {
     }
 
     pub fn detach(self: *Debugger) void {
+        if (self.core_mode) return;
         if (self.mem_fd >= 0) {
             _ = linux.close(self.mem_fd);
             self.mem_fd = -1;
@@ -371,12 +737,14 @@ pub const Debugger = struct {
     }
 
     pub fn refreshRegs(self: *Debugger) !void {
+        if (self.core_mode) return;
         const rc = linux.ptrace(linux.PTRACE.GETREGS, self.tid, 0, @intFromPtr(&self.regs), 0);
         if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
         self.saveThread();
     }
 
     pub fn writeRegs(self: *Debugger) !void {
+        if (self.core_mode) return Error.PtraceFailed;
         const rc = linux.ptrace(linux.PTRACE.SETREGS, self.tid, 0, @intFromPtr(&self.regs), 0);
         if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
         self.saveThread();
@@ -417,6 +785,13 @@ pub const Debugger = struct {
     }
 
     pub fn readXstate(self: *Debugger, out: []u8) !void {
+        if (self.core_mode) {
+            if (self.core_xstate.len == 0) return Error.PtraceFailed;
+            const n = @min(out.len, self.core_xstate.len);
+            @memcpy(out[0..n], self.core_xstate[0..n]);
+            if (n < 832) return Error.PtraceFailed;
+            return;
+        }
         var iov = Iovec{ .base = out.ptr, .len = out.len };
         const rc = linux.ptrace(linux.PTRACE.GETREGSET, self.tid, 0x202, @intFromPtr(&iov), 0);
         if (linux.errno(rc) != .SUCCESS) return Error.PtraceFailed;
@@ -737,6 +1112,7 @@ pub const Debugger = struct {
     }
 
     pub fn interrupt(self: *Debugger) void {
+        if (self.core_mode) return;
         for (self.threads.items) |t| {
             if (t.state != .running) continue;
             if (self.seized) {
@@ -748,6 +1124,11 @@ pub const Debugger = struct {
     }
 
     pub fn kill(self: *Debugger) void {
+        if (self.core_mode) {
+            self.pid = -1;
+            self.tid = -1;
+            return;
+        }
         if (self.pid > 0) {
             for (self.threads.items) |t| {
                 _ = linux.ptrace(linux.PTRACE.KILL, t.tid, 0, 0, 0);
@@ -1033,8 +1414,77 @@ pub const Debugger = struct {
         if (n != 1) return Error.MemoryWriteFailed;
     }
 
+    fn coreReadMemory(self: *Debugger, addr: u64, out: []u8) !usize {
+        if (self.core_map_addr == 0 or self.core_map_len == 0) return Error.MemoryReadFailed;
+        const map_ptr: [*]const u8 = @ptrFromInt(self.core_map_addr);
+        const map = map_ptr[0..self.core_map_len];
+        var done: usize = 0;
+        while (done < out.len) {
+            const a = addr + done;
+            var progress: usize = 0;
+
+            for (self.core_segments) |seg| {
+                if (a < seg.vaddr) continue;
+                const off = a - seg.vaddr;
+                if (off >= seg.memsz) continue;
+                if (off < seg.filesz) {
+                    const avail: usize = @intCast(@min(out.len - done, seg.filesz - off));
+                    const fo: usize = @intCast(seg.offset + off);
+                    if (fo + avail <= map.len) {
+                        @memcpy(out[done..][0..avail], map[fo..][0..avail]);
+                        progress = avail;
+                    }
+                }
+                break;
+            }
+
+            if (progress == 0) {
+                for (self.core_files) |*fm| {
+                    if (a < fm.start or a >= fm.end) continue;
+                    const max_len: usize = @intCast(@min(out.len - done, fm.end - a));
+                    if (fm.fd < 0) {
+                        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+                        if (fm.path.len >= pbuf.len) break;
+                        @memcpy(pbuf[0..fm.path.len], fm.path);
+                        pbuf[fm.path.len] = 0;
+                        const z: [*:0]const u8 = @ptrCast(&pbuf);
+                        const rc = linux.openat(linux.AT.FDCWD, z, .{ .ACCMODE = .RDONLY }, 0);
+                        if (linux.errno(rc) != .SUCCESS) break;
+                        fm.fd = @intCast(rc);
+                    }
+                    const file_off: u64 = fm.off + (a - fm.start);
+                    const n = linux.pread(fm.fd, out[done..].ptr, max_len, @intCast(file_off));
+                    if (linux.errno(n) == .SUCCESS and n > 0) {
+                        progress = n;
+                    }
+                    break;
+                }
+            }
+
+            if (progress == 0) {
+                var in_seg = false;
+                for (self.core_segments) |seg| {
+                    if (a < seg.vaddr) continue;
+                    const off = a - seg.vaddr;
+                    if (off >= seg.memsz) continue;
+                    const avail: usize = @intCast(@min(out.len - done, seg.memsz - off));
+                    @memset(out[done..][0..avail], 0);
+                    progress = avail;
+                    in_seg = true;
+                    break;
+                }
+                if (!in_seg) break;
+            }
+
+            done += progress;
+        }
+        if (done == 0) return Error.MemoryReadFailed;
+        return done;
+    }
+
     pub fn readMemory(self: *Debugger, addr: u64, out: []u8) !usize {
         if (out.len == 0) return 0;
+        if (self.core_mode) return self.coreReadMemory(addr, out);
         if (self.mem_fd >= 0) {
             const rc = linux.pread(self.mem_fd, out.ptr, out.len, @intCast(addr));
             if (linux.errno(rc) == .SUCCESS and rc > 0) return rc;
@@ -1044,6 +1494,7 @@ pub const Debugger = struct {
 
     pub fn writeMemory(self: *Debugger, addr: u64, data: []const u8) !usize {
         if (data.len == 0) return 0;
+        if (self.core_mode) return Error.MemoryWriteFailed;
         if (self.mem_fd >= 0) {
             const rc = linux.pwrite(self.mem_fd, data.ptr, data.len, @intCast(addr));
             if (linux.errno(rc) == .SUCCESS) return rc;
@@ -1185,6 +1636,31 @@ fn regValueByName(regs: Registers, name: []const u8) ?u64 {
     if (std.mem.eql(u8, name, "r15")) return regs.r15;
     if (std.mem.eql(u8, name, "eflags") or std.mem.eql(u8, name, "rflags")) return regs.eflags;
     return null;
+}
+
+fn align4(n: u32) usize {
+    return @intCast((n + 3) & ~@as(u32, 3));
+}
+
+fn cu16(data: []const u8, off: usize) ?u16 {
+    if (off + 2 > data.len) return null;
+    return std.mem.readInt(u16, data[off..][0..2], .little);
+}
+
+fn cu32(data: []const u8, off: usize) ?u32 {
+    if (off + 4 > data.len) return null;
+    return std.mem.readInt(u32, data[off..][0..4], .little);
+}
+
+fn cu64(data: []const u8, off: usize) ?u64 {
+    if (off + 8 > data.len) return null;
+    return std.mem.readInt(u64, data[off..][0..8], .little);
+}
+
+fn coreAppendFmt(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
+    var tmp: [512]u8 = undefined;
+    const out = std.fmt.bufPrint(&tmp, fmt, args) catch return error.NameTooLong;
+    try buf.appendSlice(allocator, out);
 }
 
 fn listTasks(allocator: std.mem.Allocator, pid: linux.pid_t) ![]linux.pid_t {

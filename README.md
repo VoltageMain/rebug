@@ -9,7 +9,7 @@ and parses ELF64 files without external dependencies.
 
 ## Status
 
-Development snapshot (`0.6.0`). Expect rough edges and an evolving interface.
+Development snapshot (`0.7.0`). Expect rough edges and an evolving interface.
 
 ## Features
 
@@ -39,6 +39,7 @@ Development snapshot (`0.6.0`). Expect rough edges and an evolving interface.
 - Cross-reference search (`xref <addr|symbol>`) with an xref pane
 - Session save/load, command history and thread names
 - Plain line-based CLI/REPL mode (`--cli`) for scripts, CI and AI agents
+- Core dump loading (`--core`) in TUI, CLI and batch mode
 - OSC 52 clipboard copy of an address
 
 ## Build
@@ -81,6 +82,18 @@ Java / Minecraft mode (enables JIT symbol loading and the Java methods pane):
 rebug --minecraft -p <pid>
 rebug --java -p <pid>
 ```
+
+Core dump inspection (read-only; TUI, CLI and batch):
+
+```sh
+rebug --core crash.core
+rebug --core crash.core --exe ./program
+printf 'bt\nregs\nx rsp 64\ndisasm rip 8\nquit\n' | rebug --cli --core crash.core
+```
+
+Core mode loads registers from `NT_PRSTATUS`, vector state from `NT_FPREGSET` /
+`NT_X86_XSTATE`, mappings from `NT_FILE` and file-backed code from the mapped
+files on disk. Live commands such as step/continue/breakpoints are disabled.
 
 Plain terminal / REPL mode (no TUI, no ANSI alternate screen):
 
@@ -213,6 +226,13 @@ src/batch.zig      headless command/script runner
 src/disasm.zig     x86-64 instruction decoder and Intel-syntax formatter
 ```
 
+## Core dumps
+
+rebug parses ELF64 x86-64 core files directly (`NT_PRSTATUS`, `NT_FPREGSET`,
+`NT_X86_XSTATE`, `NT_AUXV`, `NT_FILE` and `PT_LOAD`). Stack unwinding via
+`.eh_frame`, symbolization, source locations, disassembly, xrefs and memory
+search all work in core mode. The core session is read-only.
+
 ## Limitations
 
 - x86-64 Linux only
@@ -220,7 +240,7 @@ src/disasm.zig     x86-64 instruction decoder and Intel-syntax formatter
 - DWARF source pane is read-only; no source-level stepping yet
 - Follow-fork child mode is not supported; parent mode detaches the child safely
 - Follow-exec is supported
-- No core-dump loading yet
+- Core dump sessions are read-only (no live stepping/breakpoints)
 - Inferior stdin is connected to `/dev/null`
 
 ## License

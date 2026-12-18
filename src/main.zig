@@ -5,7 +5,7 @@ const App = @import("app.zig").App;
 const batch = @import("batch.zig");
 const debugger = @import("debugger.zig");
 
-const version = "0.6.0";
+const version = "0.7.0";
 
 pub fn main(init: std.process.Init.Minimal) !void {
     if (builtin.cpu.arch != .x86_64) @compileError("rebug currently supports x86_64 Linux only");
@@ -20,6 +20,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var target: ?[:0]const u8 = null;
     var attach_pid: ?linux.pid_t = null;
+    var core_path: ?[]const u8 = null;
+    var exe_override: ?[]const u8 = null;
     var java_mode = false;
     var minecraft = false;
     var batch_mode = false;
@@ -47,6 +49,28 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
         if (std.mem.eql(u8, arg, "--batch")) {
             batch_mode = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--exe")) {
+            i += 1;
+            if (i >= args.len) {
+                std.debug.print("rebug: missing exe path\n", .{});
+                return;
+            }
+            exe_override = std.mem.span(args[i]);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--core")) {
+            i += 1;
+            if (i >= args.len) {
+                std.debug.print("rebug: missing core file\n", .{});
+                return;
+            }
+            core_path = std.mem.span(args[i]);
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--core=")) {
+            core_path = arg["--core=".len..];
             continue;
         }
         if (std.mem.eql(u8, arg, "--cli") or std.mem.eql(u8, arg, "--repl") or
@@ -119,12 +143,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
         break;
     }
 
-    if (attach_pid == null and target == null) {
+    if (attach_pid == null and target == null and core_path == null) {
         printUsage();
         return;
     }
     if (attach_pid != null and target != null) {
         std.debug.print("rebug: choose either a program or --pid\n", .{});
+        return;
+    }
+    if (core_path != null and attach_pid != null) {
+        std.debug.print("rebug: choose either --core or --pid\n", .{});
         return;
     }
 
@@ -137,7 +165,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var argv_list = std.ArrayList(?[*:0]const u8).empty;
     defer argv_list.deinit(allocator);
 
-    if (target) |t| {
+    if (core_path != null) {
+        const exe_src = exe_override orelse target;
+        if (exe_src) |e| resolved = try resolveTarget(allocator, e, env_view);
+    } else if (target) |t| {
+        if (exe_override != null) {
+            std.debug.print("rebug: --exe is only valid with --core\n", .{});
+            return;
+        }
         resolved = try resolveTarget(allocator, t, env_view);
         const ti = target_index.?;
         try argv_list.append(allocator, args[ti]);
@@ -147,7 +182,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     if (cli_mode) {
-        const code = batch.repl(allocator, resolved, attach_pid, argv, envp, commands.items) catch |err| {
+        const code = batch.repl(allocator, resolved, attach_pid, core_path, argv, envp, commands.items) catch |err| {
             std.debug.print("rebug: cli error: {s}\n", .{@errorName(err)});
             if (resolved) |r| allocator.free(r);
             return err;
@@ -158,7 +193,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     if (batch_mode) {
-        const code = batch.run(allocator, resolved, attach_pid, argv, envp, commands.items) catch |err| {
+        const code = batch.run(allocator, resolved, attach_pid, core_path, argv, envp, commands.items) catch |err| {
             std.debug.print("rebug: batch error: {s}\n", .{@errorName(err)});
             if (resolved) |r| allocator.free(r);
             return err;
@@ -172,6 +207,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         allocator,
         resolved,
         attach_pid,
+        core_path,
         argv,
         envp,
         java_mode,
@@ -231,10 +267,12 @@ fn printUsage() void {
         \\
         \\usage: rebug <program> [args...]
         \\       rebug --cli <program| -p pid>   plain line-based REPL
+        \\       rebug --core <core> [--exe <path>]
         \\       rebug -p <pid> [--java] [--minecraft]
         \\
         \\options:
         \\  --cli, --repl, --plain     line-based terminal mode (no TUI)
+        \\  --core <file>              load a core dump (use --exe or a positional path)
         \\  -p, --pid, --attach <pid>  attach to a running process
         \\  --java                     enable Java JIT symbol mode (perf map)
         \\  --minecraft                Java mode tuned for Minecraft

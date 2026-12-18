@@ -86,6 +86,7 @@ pub const App = struct {
         allocator: std.mem.Allocator,
         target: ?[:0]const u8,
         attach_pid: ?linux.pid_t,
+        core_path: ?[]const u8,
         argv: [*:null]const ?[*:0]const u8,
         envp: [*:null]const ?[*:0]const u8,
         java_mode: bool,
@@ -93,6 +94,10 @@ pub const App = struct {
     ) !App {
         var terminal = try term.Terminal.init();
         errdefer terminal.deinit();
+
+        if (core_path) |cp| {
+            return initCore(allocator, terminal, cp, target, java_mode, minecraft);
+        }
 
         var dbg = debugger.Debugger.init(allocator);
         errdefer dbg.deinit(allocator);
@@ -161,7 +166,7 @@ pub const App = struct {
         };
         app.size = terminal.size;
         if (java_mode) app.bottom = .java;
-        app.modules.refresh(app.dbg.pid) catch {};
+        app.refreshModules();
         app.base = app.findBase() orelse 0;
         app.entry = app.base + app.elf.entry;
 
@@ -171,7 +176,7 @@ pub const App = struct {
             app.setStatusFmt("attached to pid {d} at 0x{x}", .{ app.dbg.pid, app.dbg.regs.rip });
         } else {
             try app.runToEntry();
-            app.modules.refresh(app.dbg.pid) catch {};
+            app.refreshModules();
             app.cursor = if (app.dbg.state == .stopped) app.dbg.regs.rip else app.entry;
             app.hex_addr = app.cursor & ~@as(u64, 0xF);
             if (app.dbg.state == .stopped) {
@@ -182,6 +187,68 @@ pub const App = struct {
         }
 
         return app;
+    }
+
+    fn initCore(
+        allocator: std.mem.Allocator,
+        terminal: term.Terminal,
+        core_path: []const u8,
+        exe_override: ?[:0]const u8,
+        java_mode: bool,
+        minecraft: bool,
+    ) !App {
+        var dbg = debugger.Debugger.init(allocator);
+        errdefer dbg.deinit(allocator);
+
+        const exe_path = try dbg.loadCore(core_path, if (exe_override) |e| e else null);
+        errdefer allocator.free(exe_path);
+
+        const data = try debugger.Debugger.readFileAlloc(allocator, exe_path, 512 * 1024 * 1024);
+        errdefer allocator.free(data);
+        var elf = try elfmod.Elf.init(allocator, data);
+        errdefer elf.deinit(allocator);
+
+        var app = App{
+            .allocator = allocator,
+            .terminal = terminal,
+            .dbg = dbg,
+            .elf_data = data,
+            .elf = elf,
+            .target = exe_path,
+            .modules = modulesmod.Modules.init(allocator),
+            .java_mode = java_mode,
+            .minecraft = minecraft,
+            .out_fd = -1,
+        };
+        app.size = terminal.size;
+        app.modules.refreshFromMapsText(dbg.coreMaps(), dbg.pid) catch {};
+        app.base = app.findBase() orelse 0;
+        app.entry = app.base + app.elf.entry;
+        app.cursor = app.dbg.regs.rip;
+        app.hex_addr = app.cursor & ~@as(u64, 0xF);
+        if (java_mode) {
+            app.bottom = .java;
+        } else if (app.modules.location(app.cursor) != null) {
+            app.bottom = .source;
+        }
+        app.setStatusFmt("core pid {d} rip 0x{x}", .{ app.dbg.pid, app.dbg.regs.rip });
+        return app;
+    }
+
+    fn refreshModules(self: *App) void {
+        if (self.dbg.core_mode) {
+            self.modules.refreshFromMapsText(self.dbg.coreMaps(), self.dbg.pid) catch {};
+        } else {
+            self.modules.refresh(self.dbg.pid) catch {};
+        }
+    }
+
+    fn coreBlocked(self: *App) bool {
+        if (self.dbg.core_mode) {
+            self.setStatus("not available in core mode");
+            return true;
+        }
+        return false;
     }
 
     fn runToEntry(self: *App) !void {
@@ -241,6 +308,13 @@ pub const App = struct {
     }
 
     fn findBase(self: *App) ?u64 {
+        if (self.dbg.core_mode) {
+            const name = std.fs.path.basename(self.target);
+            for (self.modules.files.items) |f| {
+                if (std.mem.eql(u8, std.fs.path.basename(f.path), name)) return f.base;
+            }
+            return 0;
+        }
         if (!self.elf.isPie()) return 0;
 
         var path_buf: [64]u8 = @splat(0);
@@ -529,6 +603,7 @@ pub const App = struct {
     }
 
     fn doStep(self: *App) !void {
+        if (self.coreBlocked()) return;
         if (self.dbg.state != .stopped) {
             self.setStatus("process is not running");
             return;
@@ -570,7 +645,7 @@ pub const App = struct {
 
         self.base = self.findBase() orelse 0;
         self.entry = self.base + self.elf.entry;
-        self.modules.refresh(self.dbg.pid) catch {};
+        self.refreshModules();
 
         self.dbg.clearBreakpoints(self.allocator);
 
@@ -595,6 +670,7 @@ pub const App = struct {
     }
 
     fn restart(self: *App) !void {
+        if (self.coreBlocked()) return;
         if (self.attached) {
             self.setStatus("cannot restart an attached process");
             return;
@@ -653,7 +729,7 @@ pub const App = struct {
         self.base = self.findBase() orelse 0;
         self.entry = self.base + self.elf.entry;
         try self.runToEntry();
-        self.modules.refresh(self.dbg.pid) catch {};
+        self.refreshModules();
 
         for (saved.items) |bp| {
             _ = self.dbg.toggleBreakpoint(self.allocator, bp.addr) catch continue;
@@ -679,6 +755,7 @@ pub const App = struct {
     }
 
     fn doUntilCursor(self: *App) !void {
+        if (self.coreBlocked()) return;
         if (self.dbg.state != .stopped) {
             self.setStatus("process is not running");
             return;
@@ -691,6 +768,7 @@ pub const App = struct {
     }
 
     fn doLineStep(self: *App) !void {
+        if (self.coreBlocked()) return;
         if (self.dbg.state != .stopped) {
             self.setStatus("process is not running");
             return;
@@ -726,6 +804,7 @@ pub const App = struct {
     }
 
     fn doLineNext(self: *App) !void {
+        if (self.coreBlocked()) return;
         if (self.dbg.state != .stopped) {
             self.setStatus("process is not running");
             return;
@@ -738,6 +817,7 @@ pub const App = struct {
     }
 
     fn doNext(self: *App) !void {
+        if (self.coreBlocked()) return;
         if (self.dbg.state != .stopped) {
             self.setStatus("process is not running");
             return;
@@ -759,6 +839,7 @@ pub const App = struct {
     }
 
     fn doFinish(self: *App) !void {
+        if (self.coreBlocked()) return;
         if (self.dbg.state != .stopped) {
             self.setStatus("process is not running");
             return;
@@ -787,6 +868,7 @@ pub const App = struct {
     }
 
     fn runToAddress(self: *App, addr: u64) !void {
+        if (self.coreBlocked()) return;
         var added = false;
         if (self.dbg.findBreakpoint(addr) == null) {
             _ = try self.dbg.toggleBreakpoint(self.allocator, addr);
@@ -797,6 +879,7 @@ pub const App = struct {
     }
 
     fn doContinue(self: *App) !void {
+        if (self.coreBlocked()) return;
         if (self.dbg.state != .stopped) {
             self.setStatus("process is not running");
             return;
@@ -881,6 +964,7 @@ pub const App = struct {
     }
 
     fn toggleBreakpointAt(self: *App, addr: u64) !void {
+        if (self.coreBlocked()) return;
         const enabled = try self.dbg.toggleBreakpoint(self.allocator, addr);
         if (enabled) {
             self.setStatusFmt("breakpoint set at 0x{x}", .{addr});
@@ -1106,6 +1190,7 @@ pub const App = struct {
             return;
         }
         if (std.mem.eql(u8, name, "cond") or std.mem.eql(u8, name, "condition")) {
+            if (self.coreBlocked()) return;
             const addr_s = it.next() orelse {
                 self.setStatus("usage: cond <addr> <expr>");
                 return;
@@ -1242,13 +1327,13 @@ pub const App = struct {
             return;
         }
         if (std.mem.eql(u8, name, "maps") or std.mem.eql(u8, name, "map")) {
-            self.modules.refresh(self.dbg.pid) catch {};
+            self.refreshModules();
             self.bottom = .maps;
             self.maps_scroll = 0;
             return;
         }
         if (std.mem.eql(u8, name, "modules") or std.mem.eql(u8, name, "mods")) {
-            self.modules.refresh(self.dbg.pid) catch {};
+            self.refreshModules();
             self.bottom = .modules;
             self.setStatusFmt("{d} modules, {d} JIT symbols", .{
                 self.modules.fileCount(),
@@ -1257,7 +1342,7 @@ pub const App = struct {
             return;
         }
         if (std.mem.eql(u8, name, "java") or std.mem.eql(u8, name, "jmethods")) {
-            self.modules.refresh(self.dbg.pid) catch {};
+            self.refreshModules();
             self.bottom = .java;
             self.setStatusFmt("{d} JIT methods", .{self.modules.perf_symbols.items.len});
             return;
@@ -1267,7 +1352,7 @@ pub const App = struct {
             return;
         }
         if (std.mem.eql(u8, name, "reload") or std.mem.eql(u8, name, "refresh")) {
-            self.modules.refresh(self.dbg.pid) catch {};
+            self.refreshModules();
             self.setStatusFmt("reloaded {d} modules, {d} JIT symbols", .{
                 self.modules.fileCount(),
                 self.modules.perf_symbols.items.len,
@@ -1275,6 +1360,7 @@ pub const App = struct {
             return;
         }
         if (std.mem.eql(u8, name, "bdel")) {
+            if (self.coreBlocked()) return;
             const num_s = it.next() orelse {
                 self.setStatus("usage: bdel <number>");
                 return;
@@ -1290,6 +1376,7 @@ pub const App = struct {
             return;
         }
         if (std.mem.eql(u8, name, "ben") or std.mem.eql(u8, name, "bdis")) {
+            if (self.coreBlocked()) return;
             const num_s = it.next() orelse {
                 self.setStatus("usage: ben|bdis <number>");
                 return;
@@ -1308,6 +1395,7 @@ pub const App = struct {
             return;
         }
         if (std.mem.eql(u8, name, "watch")) {
+            if (self.coreBlocked()) return;
             const addr_s = it.next() orelse {
                 self.setStatus("usage: watch <addr> [size] [rw]");
                 return;
@@ -1339,6 +1427,7 @@ pub const App = struct {
             return;
         }
         if (std.mem.eql(u8, name, "unwatch")) {
+            if (self.coreBlocked()) return;
             const num_s = it.next() orelse {
                 self.setStatus("usage: unwatch <dr index>");
                 return;
@@ -1353,6 +1442,7 @@ pub const App = struct {
         }
 
         if (std.mem.eql(u8, name, "reg") or std.mem.eql(u8, name, "setreg")) {
+            if (self.coreBlocked()) return;
             const reg_name = it.next() orelse {
                 self.setStatus("usage: reg <register> <value>");
                 return;
@@ -1379,6 +1469,7 @@ pub const App = struct {
         }
 
         if (std.mem.eql(u8, name, "revert") or std.mem.eql(u8, name, "undo")) {
+            if (self.coreBlocked()) return;
             const arg = it.next();
             if (arg) |tok| {
                 const num = std.fmt.parseInt(usize, tok, 10) catch 0;
@@ -1404,6 +1495,7 @@ pub const App = struct {
             return;
         }
         if (std.mem.eql(u8, name, "patch") or std.mem.eql(u8, name, "p")) {
+            if (self.coreBlocked()) return;
             const addr_s = it.next() orelse {
                 self.setStatus("usage: patch <address> <hex bytes>");
                 return;
@@ -1737,7 +1829,7 @@ pub const App = struct {
         s.reset();
 
         var info_buf: [96]u8 = undefined;
-        const state_name: []const u8 = switch (self.dbg.state) {
+        const state_name: []const u8 = if (self.dbg.core_mode) "core" else switch (self.dbg.state) {
             .stopped => "stopped",
             .running => "running",
             .exited => "exited",
