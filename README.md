@@ -9,7 +9,7 @@ and parses ELF64 files without external dependencies.
 
 ## Status
 
-Development snapshot (`0.7.0`). Expect rough edges and an evolving interface.
+Development snapshot (`0.8.0`). Expect rough edges and an evolving interface.
 
 ## Features
 
@@ -34,7 +34,7 @@ Development snapshot (`0.7.0`). Expect rough edges and an evolving interface.
 - Batch/script mode (`--batch`, `-ex`, `-x`) for reproducible sessions and CI
 - Restart with breakpoints and watchpoints preserved
 - Follow-exec for launchers and self-exec programs, with image/module refresh
-- Follow-fork in parent mode: child is detached with breakpoints removed safely
+- Follow-fork in parent or child mode, with breakpoints removed from detached processes
 - Thread switching (`thread <tid|index>`) with per-thread registers/stacks
 - Cross-reference search (`xref <addr|symbol>`) with an xref pane
 - Session save/load, command history and thread names
@@ -193,7 +193,8 @@ thread <tid|index>     switch current thread
 xref <addr|symbol>     find code references to an address
 threads                list threads and names
 set follow-exec on|off follow exec events
-show follow-exec       show setting
+set follow-fork parent|child  choose forked process to follow
+show follow-exec | show follow-fork  show settings
 save <file>            save breakpoints/watchpoints
 load <file>            load commands from a file
 u | until [addr]       run until cursor or address
@@ -238,7 +239,7 @@ search all work in core mode. The core session is read-only.
 - x86-64 Linux only
 - Software breakpoints and x86 debug-register watchpoints only
 - DWARF source pane is read-only; no source-level stepping yet
-- Follow-fork child mode is not supported; parent mode detaches the child safely
+- Follow-fork supports both parent and child modes; the non-followed process is detached safely
 - Follow-exec is supported
 - Core dump sessions are read-only (no live stepping/breakpoints)
 - Inferior stdin is connected to `/dev/null`

@@ -136,6 +136,7 @@ pub const StopReason = union(enum) {
     watchpoint: u64,
     step,
     exec,
+    fork: linux.pid_t,
     signal: u8,
     exited: u8,
     signalled: u8,
@@ -176,6 +177,7 @@ pub const Debugger = struct {
     stepping: bool = false,
     last_reason: StopReason = .none,
     follow_exec: bool = true,
+    follow_fork_child: bool = false,
     core_mode: bool = false,
     core_map_addr: usize = 0,
     core_map_len: usize = 0,
@@ -669,6 +671,10 @@ pub const Debugger = struct {
         self.follow_exec = on;
     }
 
+    pub fn setFollowForkChild(self: *Debugger, on: bool) void {
+        self.follow_fork_child = on;
+    }
+
     pub fn clearBreakpoints(self: *Debugger, allocator: std.mem.Allocator) void {
         for (self.breakpoints.items) |bp| {
             if (bp.cond) |c| allocator.free(c);
@@ -873,11 +879,21 @@ pub const Debugger = struct {
         if (event == linux.PTRACE.EVENT.FORK or event == linux.PTRACE.EVENT.VFORK) {
             var msg: usize = 0;
             const rc = linux.ptrace(linux.PTRACE.GETEVENTMSG, tid, 0, @intFromPtr(&msg), 0);
-            if (linux.errno(rc) == .SUCCESS) {
-                const ntid: linux.pid_t = @intCast(msg);
-                _ = try self.ensureThread(ntid);
-                try self.pending_detach.append(self.allocator, ntid);
+            if (linux.errno(rc) != .SUCCESS) {
+                _ = linux.ptrace(linux.PTRACE.CONT, tid, 0, 0, 0);
+                self.markRunning(tid);
+                return .running;
             }
+            const ntid: linux.pid_t = @intCast(msg);
+
+            if (self.follow_fork_child) {
+                if (try self.switchToForkedChild(tid, ntid)) {
+                    return .done;
+                }
+            }
+
+            _ = try self.ensureThread(ntid);
+            try self.pending_detach.append(self.allocator, ntid);
             _ = linux.ptrace(linux.PTRACE.CONT, tid, 0, 0, 0);
             self.markRunning(tid);
             return .running;
@@ -1137,6 +1153,80 @@ pub const Debugger = struct {
             self.pid = -1;
             self.tid = -1;
         }
+    }
+
+    fn switchToForkedChild(self: *Debugger, parent_tid: linux.pid_t, child_pid: linux.pid_t) !bool {
+        var tids: [256]linux.pid_t = undefined;
+        var n: usize = 0;
+        for (self.threads.items) |t| {
+            if (n >= tids.len) break;
+            tids[n] = t.tid;
+            n += 1;
+        }
+
+        for (tids[0..n]) |t| {
+            if (t == parent_tid) continue;
+            if (self.findThread(t)) |th| {
+                if (th.state != .running) continue;
+            } else continue;
+            if (self.seized) {
+                _ = linux.ptrace(linux.PTRACE.INTERRUPT, t, 0, 0, 0);
+            } else {
+                _ = linux.kill(t, .STOP);
+            }
+        }
+
+        for (tids[0..n]) |t| {
+            if (t == parent_tid) continue;
+            const th = self.findThread(t) orelse continue;
+            if (th.state != .running) continue;
+            var status: u32 = 0;
+            const wr = linux.waitpid(t, @ptrCast(&status), WALL);
+            if (linux.errno(wr) != .SUCCESS) continue;
+            self.collectStop(t, status) catch {};
+        }
+
+        if (self.mem_fd >= 0) {
+            for (self.breakpoints.items) |bp| {
+                if (!bp.enabled) continue;
+                var one = [_]u8{bp.original};
+                _ = linux.pwrite(self.mem_fd, one[0..].ptr, 1, @intCast(bp.addr));
+            }
+        }
+
+        for (tids[0..n]) |t| {
+            self.pokeUserTid(t, dr6_offset, 0) catch {};
+            self.pokeUserTid(t, dr7_offset, 0) catch {};
+            _ = linux.ptrace(linux.PTRACE.DETACH, t, 0, 0, 0);
+        }
+
+        self.threads.clearRetainingCapacity();
+        self.pending_detach.clearRetainingCapacity();
+        self.pending_hit = null;
+        self.stepping = false;
+        self.pid = child_pid;
+        self.tid = child_pid;
+        self.seized = false;
+        self.reopenMem();
+
+        var status: u32 = 0;
+        const wr = linux.waitpid(child_pid, @ptrCast(&status), WALL);
+        if (linux.errno(wr) != .SUCCESS) return false;
+        try self.collectStop(child_pid, status);
+        const th = self.findThread(child_pid) orelse return false;
+        if (th.state != .stopped) return false;
+        self.loadThread(child_pid);
+
+        for (self.breakpoints.items) |*bp| {
+            if (bp.enabled) {
+                self.writeByte(bp.addr, 0xCC) catch {};
+            }
+        }
+        self.applyWatchpoints() catch {};
+
+        self.state = .stopped;
+        self.last_reason = .{ .fork = child_pid };
+        return true;
     }
 
     fn takePendingDetach(self: *Debugger, tid: linux.pid_t) bool {

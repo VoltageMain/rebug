@@ -575,12 +575,24 @@ fn execute(ctx: *Ctx, line: []const u8) !void {
             const on = eql(val, "on") or eql(val, "1") or eql(val, "true");
             ctx.dbg.setFollowExec(on);
             Out.print("follow-exec {s}\n", .{if (on) "on" else "off"});
+        } else if (eql(key, "follow-fork") or eql(key, "follow_fork")) {
+            const child = eql(val, "child");
+            if (!child and !eql(val, "parent")) {
+                Out.print("follow-fork is parent or child\n", .{});
+                return;
+            }
+            ctx.dbg.setFollowForkChild(child);
+            Out.print("follow-fork {s}\n", .{if (child) "child" else "parent"});
         }
         return;
     }
     if (eql(name, "show")) {
         const key = it.next() orelse return;
-        if (eql(key, "follow-exec")) Out.print("follow-exec {s}\n", .{if (ctx.dbg.follow_exec) "on" else "off"});
+        if (eql(key, "follow-exec")) {
+            Out.print("follow-exec {s}\n", .{if (ctx.dbg.follow_exec) "on" else "off"});
+        } else if (eql(key, "follow-fork")) {
+            Out.print("follow-fork {s}\n", .{if (ctx.dbg.follow_fork_child) "child" else "parent"});
+        }
         return;
     }
     if (eql(name, "bt") or eql(name, "backtrace")) {
@@ -755,12 +767,21 @@ fn describeReason(ctx: *Ctx, reason: debugger.StopReason) void {
             refreshAfterExec(ctx);
             Out.print("exec stopped at 0x{x}\n", .{ctx.dbg.regs.rip});
         },
+        .fork => |pid| {
+            refreshAfterFork(ctx);
+            Out.print("fork: following child pid {d} at 0x{x}\n", .{ pid, ctx.dbg.regs.rip });
+        },
         .step => Out.print("stopped at 0x{x}\n", .{ctx.dbg.regs.rip}),
         .signal => |sig| Out.print("signal {d} at 0x{x}\n", .{ sig, ctx.dbg.regs.rip }),
         .exited => |code| Out.print("exited with code {d}\n", .{code}),
         .signalled => |sig| Out.print("terminated by signal {d}\n", .{sig}),
         .none => describe(ctx),
     }
+}
+
+fn refreshAfterFork(ctx: *Ctx) void {
+    ctx.modules.refresh(ctx.dbg.pid) catch {};
+    ctx.base = findBase(ctx) orelse ctx.base;
 }
 
 fn refreshAfterExec(ctx: *Ctx) void {

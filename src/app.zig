@@ -921,6 +921,11 @@ pub const App = struct {
     }
 
     fn afterStop(self: *App, reason: debugger.StopReason) void {
+        if (reason == .fork) {
+            self.refreshModules();
+            self.base = self.findBase() orelse self.base;
+            self.entry = self.base + self.elf.entry;
+        }
         if (reason == .exec) {
             self.refreshAfterExec() catch |err| {
                 self.setStatusFmt("exec refresh failed: {s}", .{@errorName(err)});
@@ -943,6 +948,7 @@ pub const App = struct {
             .breakpoint => |addr| self.setStatusFmt("breakpoint hit at 0x{x}", .{addr}),
             .watchpoint => |addr| self.setStatusFmt("watchpoint hit at 0x{x}", .{addr}),
             .exec => self.setStatusFmt("exec stopped at 0x{x}", .{self.dbg.regs.rip}),
+            .fork => |pid| self.setStatusFmt("fork: following child pid {d} at 0x{x}", .{ pid, self.dbg.regs.rip }),
             .step => self.setStatusFmt("stepped to 0x{x}", .{self.dbg.regs.rip}),
             .signal => |sig| {
                 if (sig == 19) {
@@ -1261,6 +1267,14 @@ pub const App = struct {
                 const on = std.mem.eql(u8, val, "on") or std.mem.eql(u8, val, "1") or std.mem.eql(u8, val, "true");
                 self.dbg.setFollowExec(on);
                 self.setStatusFmt("follow-exec {s}", .{if (on) "on" else "off"});
+            } else if (std.mem.eql(u8, key, "follow-fork") or std.mem.eql(u8, key, "follow_fork")) {
+                const child = std.mem.eql(u8, val, "child");
+                if (!child and !std.mem.eql(u8, val, "parent")) {
+                    self.setStatus("follow-fork is parent or child");
+                    return;
+                }
+                self.dbg.setFollowForkChild(child);
+                self.setStatusFmt("follow-fork {s}", .{if (child) "child" else "parent"});
             } else {
                 self.setStatusFmt("unknown setting: {s}", .{key});
             }
@@ -1270,6 +1284,8 @@ pub const App = struct {
             const key = it.next() orelse return;
             if (std.mem.eql(u8, key, "follow-exec")) {
                 self.setStatusFmt("follow-exec {s}", .{if (self.dbg.follow_exec) "on" else "off"});
+            } else if (std.mem.eql(u8, key, "follow-fork")) {
+                self.setStatusFmt("follow-fork {s}", .{if (self.dbg.follow_fork_child) "child" else "parent"});
             }
             return;
         }
