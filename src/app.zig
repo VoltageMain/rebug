@@ -6,6 +6,7 @@ const elfmod = @import("elf.zig");
 const disasm = @import("disasm.zig");
 const modulesmod = @import("modules.zig");
 const unwind = @import("unwind.zig");
+const localsmod = @import("locals.zig");
 
 const Focus = enum {
     disasm,
@@ -25,6 +26,7 @@ const BottomMode = enum {
     patches,
     source,
     xref,
+    locals,
 };
 
 const Patch = struct {
@@ -367,6 +369,7 @@ pub const App = struct {
                 'R' => self.restart() catch |err| self.setStatusFmt("restart failed: {s}", .{@errorName(err)}),
                 'L' => self.doLineNext() catch |err| self.setStatusFmt("line step failed: {s}", .{@errorName(err)}),
                 'T' => self.doLineStep() catch |err| self.setStatusFmt("line step failed: {s}", .{@errorName(err)}),
+                'Z' => self.bottom = if (self.bottom == .locals) .hex else .locals,
                 'o' => self.bottom = if (self.bottom == .console) .hex else .console,
                 'm' => self.bottom = if (self.bottom == .modules) .hex else .modules,
                 't' => self.bottom = if (self.bottom == .threads) .hex else .threads,
@@ -1227,6 +1230,11 @@ pub const App = struct {
             self.bottom = .threads;
             return;
         }
+        if (std.mem.eql(u8, name, "locals") or std.mem.eql(u8, name, "vars")) {
+            self.bottom = .locals;
+            self.panel_scroll = 0;
+            return;
+        }
         if (std.mem.eql(u8, name, "xref") or std.mem.eql(u8, name, "refs")) {
             const arg = it.next() orelse {
                 self.setStatus("usage: xref <addr|symbol>");
@@ -1809,6 +1817,7 @@ pub const App = struct {
             .patches => self.drawPatches(l),
             .source => self.drawSource(l),
             .xref => self.drawXref(l),
+            .locals => self.drawLocals(l),
         }
         self.drawStatus(l);
         self.drawHelp(l);
@@ -2326,7 +2335,7 @@ pub const App = struct {
 
     fn isListPanel(self: *App) bool {
         return switch (self.bottom) {
-            .modules, .threads, .breakpoints, .patches, .source, .xref => true,
+            .modules, .threads, .breakpoints, .patches, .source, .xref, .locals => true,
             else => false,
         };
     }
@@ -3013,6 +3022,59 @@ pub const App = struct {
             line_no += 1;
             if (nl == null) break;
             off = nl.? + 1;
+        }
+    }
+
+    fn drawLocals(self: *App, l: Layout) void {
+        const s = &self.screen;
+        s.fg(term.Color.gray);
+        s.box(l.bottom_y, 0, l.width, l.bottom_h);
+        s.fg(term.Color.bright_white);
+        s.raw(" Locals ");
+        s.reset();
+
+        const inner_w: usize = if (l.width > 2) l.width - 2 else 0;
+        const inner_h: usize = if (l.bottom_h > 2) l.bottom_h - 2 else 0;
+        if (inner_w == 0) return;
+
+        var res = localsmod.evaluate(self.allocator, &self.modules, &self.dbg) catch null;
+        if (res == null) {
+            s.moveTo(l.bottom_y + 1, 1);
+            s.fg(term.Color.dim);
+            s.raw("no debug info");
+            s.reset();
+            return;
+        }
+        defer res.?.deinit();
+
+        const n = res.?.items.len;
+        if (n == 0) {
+            s.moveTo(l.bottom_y + 1, 1);
+            s.fg(term.Color.dim);
+            s.raw("(no locals)");
+            s.reset();
+            return;
+        }
+        if (self.panel_scroll >= n) self.panel_scroll = n - 1;
+
+        var row: usize = 0;
+        var i = self.panel_scroll;
+        while (i < n and row < inner_h) : (i += 1) {
+            const item = res.?.items[i];
+            const val = item.value[0..item.value_len];
+            const tname = if (item.type_name.len > 0) item.type_name else "?";
+            var buf: [320]u8 = undefined;
+            const line = std.fmt.bufPrint(&buf, "{s}{s} = {s}  ({s})", .{
+                if (item.is_param) "param " else "",
+                item.name,
+                val,
+                tname,
+            }) catch "";
+            s.moveTo(l.bottom_y + 1 + @as(u16, @intCast(row)), 1);
+            s.fg(if (item.is_param) term.Color.bright_cyan else term.Color.bright_white);
+            s.raw(line[0..@min(line.len, inner_w)]);
+            s.reset();
+            row += 1;
         }
     }
 

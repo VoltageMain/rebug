@@ -603,3 +603,442 @@ fn cstrAt(data: []const u8, off: u64) []const u8 {
 test "line table declarations" {
     std.testing.refAllDecls(@This());
 }
+
+pub const LocalKind = enum {
+    signed_int,
+    unsigned_int,
+    float,
+    pointer,
+    other,
+};
+
+pub const LocalVar = struct {
+    name: []const u8,
+    type_name: []const u8,
+    byte_size: u8,
+    kind: LocalKind,
+    loc: []const u8,
+    is_param: bool,
+};
+
+pub const LocalsInfo = struct {
+    allocator: std.mem.Allocator,
+    vars: []LocalVar,
+    frame_base: []const u8,
+
+    pub fn deinit(self: *LocalsInfo) void {
+        self.allocator.free(self.vars);
+        self.* = undefined;
+    }
+};
+
+const TypeKind = enum { unknown, base, pointer, struct_, array, typedef, qualifier, enum_, ref };
+const TypeInfo = struct {
+    kind: TypeKind,
+    name: []const u8 = "",
+    byte_size: u64 = 0,
+    encoding: u64 = 0,
+    type_ref: ?u64 = null,
+};
+const FormVal = struct {
+    kind: enum { none, u, s, str, ref, block, flag, addr } = .none,
+    u: u64 = 0,
+    s: i64 = 0,
+    str: []const u8 = "",
+    ref: u64 = 0,
+    block: []const u8 = &.{},
+    flag: bool = false,
+};
+const AbbrevAttr = struct { attr: u64, form: u64, implicit: i64 = 0 };
+const AbbrevEntry = struct { code: u64, tag: u64, children: bool, attr_start: usize, attr_len: usize };
+const VarTemp = struct { name: []const u8, type_ref: ?u64, loc: []const u8, is_param: bool };
+
+fn formNumeric(v: FormVal) ?u64 {
+    return switch (v.kind) {
+        .u => v.u,
+        .addr => v.u,
+        .ref => v.ref,
+        .s => if (v.s >= 0) @intCast(v.s) else null,
+        else => null,
+    };
+}
+
+fn typeTagKind(tag: u64) TypeKind {
+    return switch (tag) {
+        0x24 => .base,
+        0x0f, 0x10 => .pointer,
+        0x13, 0x02, 0x17 => .struct_,
+        0x01 => .array,
+        0x16 => .typedef,
+        0x26, 0x35, 0x37 => .qualifier,
+        0x04, 0x08 => .enum_,
+        else => .unknown,
+    };
+}
+
+fn parseAbbrevTable(
+    allocator: std.mem.Allocator,
+    r: *Reader,
+    entries: *std.ArrayList(AbbrevEntry),
+    attrs: *std.ArrayList(AbbrevAttr),
+) !void {
+    while (true) {
+        const code = try r.uleb();
+        if (code == 0) break;
+        const tag = try r.uleb();
+        if (r.pos >= r.data.len) return error.Truncated;
+        const children = r.data[r.pos] != 0;
+        r.pos += 1;
+        const start = attrs.items.len;
+        while (true) {
+            const attr = try r.uleb();
+            const form = try r.uleb();
+            if (attr == 0 and form == 0) break;
+            var implicit: i64 = 0;
+            if (form == 0x21) implicit = try r.sleb();
+            try attrs.append(allocator, .{ .attr = attr, .form = form, .implicit = implicit });
+        }
+        try entries.append(allocator, .{
+            .code = code,
+            .tag = tag,
+            .children = children,
+            .attr_start = start,
+            .attr_len = attrs.items.len - start,
+        });
+    }
+}
+
+fn findAbbrev(entries: []const AbbrevEntry, code: u64) ?AbbrevEntry {
+    for (entries) |e| {
+        if (e.code == code) return e;
+    }
+    return null;
+}
+
+fn readForm(
+    r: *Reader,
+    form: u64,
+    implicit: i64,
+    addr_size: u8,
+    offset_size: u8,
+    unit_start: usize,
+    str_data: ?[]const u8,
+    line_str: ?[]const u8,
+) !FormVal {
+    switch (form) {
+        0x01 => return .{ .kind = .addr, .u = try readAddrSize(r, addr_size) },
+        0x03 => {
+            const len = try r.read16();
+            return .{ .kind = .block, .block = try r.bytes(len) };
+        },
+        0x04 => {
+            const len = try r.read32();
+            return .{ .kind = .block, .block = try r.bytes(len) };
+        },
+        0x05 => return .{ .kind = .u, .u = try r.read16() },
+        0x06 => return .{ .kind = .u, .u = try r.read32() },
+        0x07 => return .{ .kind = .u, .u = try r.read64() },
+        0x08 => return .{ .kind = .str, .str = try r.cstr() },
+        0x09 => {
+            const len = try r.uleb();
+            return .{ .kind = .block, .block = try r.bytes(@intCast(len)) };
+        },
+        0x0a => {
+            const len = try r.read8();
+            return .{ .kind = .block, .block = try r.bytes(len) };
+        },
+        0x0b => return .{ .kind = .u, .u = try r.read8() },
+        0x0c => return .{ .kind = .flag, .flag = (try r.read8()) != 0 },
+        0x0d => return .{ .kind = .s, .s = try r.sleb() },
+        0x0e => {
+            const off = try readOffSize(r, offset_size);
+            var s: []const u8 = "";
+            if (str_data) |sd| {
+                if (off < sd.len) s = cstrAt(sd, off);
+            }
+            return .{ .kind = .str, .str = s };
+        },
+        0x0f => return .{ .kind = .u, .u = try r.uleb() },
+        0x10 => return .{ .kind = .ref, .ref = try readOffSize(r, offset_size) },
+        0x11 => return .{ .kind = .ref, .ref = unit_start + @as(usize, @intCast(try r.read8())) },
+        0x12 => return .{ .kind = .ref, .ref = unit_start + @as(usize, @intCast(try r.read16())) },
+        0x13 => return .{ .kind = .ref, .ref = unit_start + @as(usize, @intCast(try r.read32())) },
+        0x14 => return .{ .kind = .ref, .ref = unit_start + @as(usize, @intCast(try r.read64())) },
+        0x15 => return .{ .kind = .ref, .ref = unit_start + @as(usize, @intCast(try r.uleb())) },
+        0x16 => {
+            const real_form = try r.uleb();
+            return try readForm(r, real_form, 0, addr_size, offset_size, unit_start, str_data, line_str);
+        },
+        0x17 => return .{ .kind = .u, .u = try readOffSize(r, offset_size) },
+        0x18 => {
+            const len = try r.uleb();
+            return .{ .kind = .block, .block = try r.bytes(@intCast(len)) };
+        },
+        0x19 => return .{ .kind = .flag, .flag = true },
+        0x1a => {
+            _ = try r.uleb();
+            return .{};
+        },
+        0x1b => return .{ .kind = .u, .u = try r.uleb() },
+        0x1c, 0x1d => {
+            _ = try r.read32();
+            return .{};
+        },
+        0x1e => return .{ .kind = .block, .block = try r.bytes(16) },
+        0x1f => {
+            const off = try readOffSize(r, offset_size);
+            var s: []const u8 = "";
+            if (line_str) |sd| {
+                if (off < sd.len) s = cstrAt(sd, off);
+            }
+            return .{ .kind = .str, .str = s };
+        },
+        0x20 => {
+            _ = try r.read64();
+            return .{};
+        },
+        0x21 => return .{ .kind = .s, .s = implicit },
+        else => return error.UnsupportedForm,
+    }
+}
+
+fn readAddrSize(r: *Reader, size: u8) !u64 {
+    return switch (size) {
+        4 => try r.read32(),
+        8 => try r.read64(),
+        else => error.Unsupported,
+    };
+}
+
+fn readOffSize(r: *Reader, size: u8) !u64 {
+    return switch (size) {
+        4 => try r.read32(),
+        8 => try r.read64(),
+        else => error.Unsupported,
+    };
+}
+
+fn resolveType(types: *const std.AutoHashMap(u64, TypeInfo), start_ref: u64) ?TypeInfo {
+    var ref = start_ref;
+    var depth: usize = 0;
+    while (depth < 12) : (depth += 1) {
+        const ti = types.get(ref) orelse return null;
+        switch (ti.kind) {
+            .typedef, .qualifier => {
+                if (ti.type_ref) |next| {
+                    if (next == ref) return ti;
+                    ref = next;
+                    continue;
+                }
+                return ti;
+            },
+            else => return ti,
+        }
+    }
+    return null;
+}
+
+fn classifyType(ti: TypeInfo) LocalKind {
+    return switch (ti.kind) {
+        .pointer, .ref => .pointer,
+        .base => switch (ti.encoding) {
+            0x03, 0x04 => .float,
+            0x05, 0x06 => .signed_int,
+            else => .unsigned_int,
+        },
+        else => .other,
+    };
+}
+
+pub fn parseLocals(allocator: std.mem.Allocator, elf: elfmod.Elf, pc_rel: u64) !?LocalsInfo {
+    const info_sec = elf.findSection(".debug_info") orelse return null;
+    const info = elf.sectionData(info_sec) orelse return null;
+    const ab_sec = elf.findSection(".debug_abbrev") orelse return null;
+    const ab = elf.sectionData(ab_sec) orelse return null;
+    const str_data = if (elf.findSection(".debug_str")) |s| elf.sectionData(s) else null;
+    const line_str = if (elf.findSection(".debug_line_str")) |s| elf.sectionData(s) else null;
+
+    var types = std.AutoHashMap(u64, TypeInfo).init(allocator);
+    defer types.deinit();
+
+    var vars = std.ArrayList(VarTemp).empty;
+    defer vars.deinit(allocator);
+
+    var found = false;
+    var frame_base: []const u8 = "";
+
+    var r = Reader{ .data = info };
+    while (r.pos + 4 <= info.len) {
+        const unit_start = r.pos;
+        const length32 = r.read32() catch break;
+        if (length32 == 0) break;
+        var length: u64 = length32;
+        var offset_size: u8 = 4;
+        if (length32 == 0xFFFFFFFF) {
+            length = r.read64() catch break;
+            offset_size = 8;
+        }
+        const unit_end = r.pos + length;
+        if (unit_end > info.len or unit_end < r.pos) break;
+
+        const version = r.read16() catch break;
+        var addr_size: u8 = 8;
+        var abbrev_off: u64 = 0;
+        if (version >= 5) {
+            _ = r.read8() catch break;
+            addr_size = r.read8() catch break;
+            abbrev_off = if (offset_size == 8) (r.read64() catch break) else (r.read32() catch break);
+        } else {
+            abbrev_off = if (offset_size == 8) (r.read64() catch break) else (r.read32() catch break);
+            addr_size = r.read8() catch break;
+        }
+        if (abbrev_off >= ab.len) {
+            r.pos = unit_end;
+            continue;
+        }
+
+        var ab_r = Reader{ .data = ab, .pos = @intCast(abbrev_off) };
+        var ab_entries = std.ArrayList(AbbrevEntry).empty;
+        defer ab_entries.deinit(allocator);
+        var ab_attrs = std.ArrayList(AbbrevAttr).empty;
+        defer ab_attrs.deinit(allocator);
+        parseAbbrevTable(allocator, &ab_r, &ab_entries, &ab_attrs) catch {
+            r.pos = unit_end;
+            continue;
+        };
+
+        var depth: usize = 0;
+        var in_target = false;
+        var target_depth: usize = 0;
+        while (r.pos < unit_end) {
+            const die_off = r.pos;
+            const code = r.uleb() catch break;
+            if (code == 0) {
+                if (depth > 0) depth -= 1;
+                if (in_target and depth <= target_depth) in_target = false;
+                continue;
+            }
+            const abe = findAbbrev(ab_entries.items, code) orelse break;
+
+            var name: []const u8 = "";
+            var type_ref: ?u64 = null;
+            var loc: []const u8 = "";
+            var low_pc: ?u64 = null;
+            var high_val: ?u64 = null;
+            var high_is_addr = false;
+            var fb: []const u8 = "";
+            var byte_size: u64 = 0;
+            var encoding: u64 = 0;
+
+            var ok = true;
+            var ai: usize = 0;
+            while (ai < abe.attr_len) : (ai += 1) {
+                const at = ab_attrs.items[abe.attr_start + ai];
+                const val = readForm(&r, at.form, at.implicit, addr_size, offset_size, unit_start, str_data, line_str) catch {
+                    ok = false;
+                    break;
+                };
+                switch (at.attr) {
+                    0x03 => if (val.kind == .str) {
+                        name = val.str;
+                    },
+                    0x49 => if (val.kind == .ref) {
+                        type_ref = val.ref;
+                    },
+                    0x02 => if (val.kind == .block) {
+                        loc = val.block;
+                    },
+                    0x11 => {
+                        low_pc = formNumeric(val);
+                    },
+                    0x12 => {
+                        high_val = formNumeric(val);
+                        high_is_addr = val.kind == .addr;
+                    },
+                    0x40 => if (val.kind == .block) {
+                        fb = val.block;
+                    },
+                    0x0b => {
+                        byte_size = formNumeric(val) orelse 0;
+                    },
+                    0x3e => {
+                        encoding = formNumeric(val) orelse 0;
+                    },
+                    else => {},
+                }
+            }
+            if (!ok) break;
+
+            const tk = typeTagKind(abe.tag);
+            if (tk != .unknown) {
+                types.put(die_off, .{
+                    .kind = tk,
+                    .name = name,
+                    .byte_size = byte_size,
+                    .encoding = encoding,
+                    .type_ref = type_ref,
+                }) catch {};
+            }
+
+            if (abe.tag == 0x2e and !found) {
+                if (low_pc != null and high_val != null) {
+                    const low = low_pc.?;
+                    const end_addr = if (high_is_addr) high_val.? else low + high_val.?;
+                    if (pc_rel >= low and pc_rel < end_addr) {
+                        found = true;
+                        in_target = true;
+                        target_depth = depth;
+                        frame_base = fb;
+                    }
+                }
+            } else if (in_target and (abe.tag == 0x05 or abe.tag == 0x34)) {
+                if (name.len > 0 and loc.len > 0) {
+                    try vars.append(allocator, .{
+                        .name = name,
+                        .type_ref = type_ref,
+                        .loc = loc,
+                        .is_param = abe.tag == 0x05,
+                    });
+                }
+            }
+
+            if (abe.children) depth += 1;
+        }
+        r.pos = unit_end;
+    }
+
+    if (!found) return null;
+
+    var out = try allocator.alloc(LocalVar, vars.items.len);
+    errdefer allocator.free(out);
+    for (vars.items, 0..) |v, i| {
+        var kind: LocalKind = .other;
+        var tname: []const u8 = "";
+        var size: u64 = 8;
+        if (v.type_ref) |tr| {
+            if (resolveType(&types, tr)) |ti| {
+                kind = classifyType(ti);
+                tname = ti.name;
+                if (ti.byte_size > 0) size = ti.byte_size;
+            }
+        }
+        if (size > 64) size = 64;
+        out[i] = .{
+            .name = v.name,
+            .type_name = tname,
+            .byte_size = @intCast(if (size == 0) 8 else size),
+            .kind = kind,
+            .loc = v.loc,
+            .is_param = v.is_param,
+        };
+    }
+    return .{
+        .allocator = allocator,
+        .vars = out,
+        .frame_base = frame_base,
+    };
+}
+
+test "locals declarations" {
+    std.testing.refAllDecls(@This());
+}

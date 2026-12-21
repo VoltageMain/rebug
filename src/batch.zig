@@ -6,6 +6,7 @@ const elfmod = @import("elf.zig");
 const modulesmod = @import("modules.zig");
 const disasm = @import("disasm.zig");
 const unwind = @import("unwind.zig");
+const localsmod = @import("locals.zig");
 
 const Out = struct {
     fn write(s: []const u8) void {
@@ -505,6 +506,29 @@ fn execute(ctx: *Ctx, line: []const u8) !void {
     }
     if (eql(name, "regs") or eql(name, "info registers")) {
         printRegs(ctx);
+        return;
+    }
+    if (eql(name, "locals") or eql(name, "vars")) {
+        var res = localsmod.evaluate(ctx.allocator, &ctx.modules, &ctx.dbg) catch null;
+        if (res == null) {
+            Out.print("(no locals)\n", .{});
+            return;
+        }
+        defer res.?.deinit();
+        if (res.?.items.len == 0) {
+            Out.print("(no locals)\n", .{});
+            return;
+        }
+        for (res.?.items) |item| {
+            const val = item.value[0..item.value_len];
+            const tname = if (item.type_name.len > 0) item.type_name else "?";
+            Out.print("{s}{s} = {s} ({s})\n", .{
+                if (item.is_param) "param " else "",
+                item.name,
+                val,
+                tname,
+            });
+        }
         return;
     }
     if (eql(name, "info") or eql(name, "pid") or eql(name, "state")) {

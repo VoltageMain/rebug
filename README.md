@@ -9,7 +9,7 @@ and parses ELF64 files without external dependencies.
 
 ## Status
 
-Development snapshot (`0.8.0`). Expect rough edges and an evolving interface.
+Development snapshot (`0.9.0`). Expect rough edges and an evolving interface.
 
 ## Features
 
@@ -22,6 +22,7 @@ Development snapshot (`0.8.0`). Expect rough edges and an evolving interface.
 - Async continue with `Ctrl-C` interrupt
 - Call-stack unwinding through `.eh_frame` CFI/FDE
 - DWARF `.debug_line` source locations, source pane and source-line stepping
+- DWARF local variables and parameters pane (`locals` / `Z`)
 - Source breakpoints by `file:line` and `b <file>:<line>`
 - ELF64 symbols from the main binary and all loaded modules (`.dynsym` / `.symtab`)
 - Java/Minecraft JIT symbols from `/tmp/perf-<pid>.map`
@@ -146,6 +147,7 @@ resolved from `/proc/<pid>/maps` and their ELF dynamic symbols automatically.
 | `v` | Java JIT methods pane |
 | `V` | XMM/YMM vectors and eflags |
 | `S` | call stack and annotated raw stack |
+| `Z` | locals and parameters pane |
 | `M` | memory map pane |
 | `P` | patch history pane |
 | `L` | step to next source line |
@@ -180,6 +182,7 @@ bl                     show breakpoints
 x <addr|reg>           open hex view at address
 source | src           show source pane
 where                  print current file:line
+locals | vars          show local variables and parameters
 restart                restart and re-apply breakpoints/watchpoints
 patch <addr> <hex>     write bytes and record the original
 revert [n]             revert one patch or all patches
@@ -222,7 +225,8 @@ src/debugger.zig   ptrace, threads, breakpoints, watchpoints and memory
 src/elf.zig        ELF64 parser, segments, sections, symbols
 src/modules.zig    /proc/pid/maps modules, .dynsym and perf-map symbols
 src/unwind.zig     .eh_frame CIE/FDE parsing and stack unwinding
-src/dwarf.zig      DWARF .debug_line parsing and source locations
+src/dwarf.zig      DWARF .debug_line, .debug_info locals and types
+src/locals.zig     local variable location evaluation and formatting
 src/batch.zig      headless command/script runner
 src/disasm.zig     x86-64 instruction decoder and Intel-syntax formatter
 ```
@@ -238,7 +242,7 @@ search all work in core mode. The core session is read-only.
 
 - x86-64 Linux only
 - Software breakpoints and x86 debug-register watchpoints only
-- DWARF source pane is read-only; no source-level stepping yet
+- DWARF locals support common location expressions (fbreg, breg, reg, addr, CFA) and scalar/pointer types
 - Follow-fork supports both parent and child modes; the non-followed process is detached safely
 - Follow-exec is supported
 - Core dump sessions are read-only (no live stepping/breakpoints)
