@@ -7,6 +7,7 @@ const modulesmod = @import("modules.zig");
 const disasm = @import("disasm.zig");
 const unwind = @import("unwind.zig");
 const localsmod = @import("locals.zig");
+const java = @import("java.zig");
 
 const Out = struct {
     fn write(s: []const u8) void {
@@ -33,6 +34,7 @@ const Ctx = struct {
     path: [:0]const u8,
     owns_path: bool = false,
     base: u64,
+    envp: [*:null]const ?[*:0]const u8,
     modules: modulesmod.Modules,
     had_error: bool = false,
     quit: bool = false,
@@ -61,9 +63,10 @@ pub fn run(
     core_path: ?[]const u8,
     argv: [*:null]const ?[*:0]const u8,
     envp: [*:null]const ?[*:0]const u8,
+    java_mode: bool,
     commands: []const []const u8,
 ) !u8 {
-    var ctx = try setup(allocator, target, attach_pid, core_path, argv, envp, false);
+    var ctx = try setup(allocator, target, attach_pid, core_path, argv, envp, java_mode, false);
     defer ctx.deinit();
 
     for (commands) |cmd_line| {
@@ -87,9 +90,10 @@ pub fn repl(
     core_path: ?[]const u8,
     argv: [*:null]const ?[*:0]const u8,
     envp: [*:null]const ?[*:0]const u8,
+    java_mode: bool,
     initial: []const []const u8,
 ) !u8 {
-    var ctx = try setup(allocator, target, attach_pid, core_path, argv, envp, true);
+    var ctx = try setup(allocator, target, attach_pid, core_path, argv, envp, java_mode, true);
     defer ctx.deinit();
 
     for (initial) |cmd_line| {
@@ -135,9 +139,10 @@ fn setup(
     core_path: ?[]const u8,
     argv: [*:null]const ?[*:0]const u8,
     envp: [*:null]const ?[*:0]const u8,
+    java_mode: bool,
     capture: bool,
 ) !Ctx {
-    if (core_path) |cp| return setupCore(allocator, cp, target, capture);
+    if (core_path) |cp| return setupCore(allocator, cp, target, envp, capture);
     var path: [:0]const u8 = undefined;
     if (attach_pid) |pid| {
         path = try readExePath(allocator, pid);
@@ -153,6 +158,7 @@ fn setup(
 
     var dbg = debugger.Debugger.init(allocator);
     errdefer dbg.deinit(allocator);
+    dbg.setPassSignals(java_mode);
 
     var pipe_fds = [2]linux.fd_t{ -1, -1 };
     errdefer {
@@ -188,6 +194,7 @@ fn setup(
         .path = path,
         .owns_path = attach_pid != null,
         .base = 0,
+        .envp = envp,
         .modules = modulesmod.Modules.init(allocator),
         .capture = capture,
         .out_fd = pipe_fds[0],
@@ -217,6 +224,7 @@ fn setupCore(
     allocator: std.mem.Allocator,
     core_path: []const u8,
     exe_override: ?[:0]const u8,
+    envp: [*:null]const ?[*:0]const u8,
     capture: bool,
 ) !Ctx {
     var dbg = debugger.Debugger.init(allocator);
@@ -238,6 +246,7 @@ fn setupCore(
         .path = exe_path,
         .owns_path = true,
         .base = 0,
+        .envp = envp,
         .modules = modulesmod.Modules.init(allocator),
         .capture = capture,
         .out_fd = -1,
@@ -310,7 +319,7 @@ fn isLiveCommand(name: []const u8) bool {
         "c", "continue", "run", "s", "step", "si", "n", "next", "f", "finish",
         "u", "until", "line", "nl", "nextline", "sline", "step-line", "stepline",
         "b", "break", "cond", "condition", "watch", "unwatch", "reg", "setreg",
-        "patch", "p", "revert", "undo",
+        "patch", "p", "revert", "undo", "java-agent", "jattach",
     };
     for (live) |cmd| {
         if (eql(name, cmd)) return true;
@@ -335,7 +344,8 @@ fn execute(ctx: *Ctx, line: []const u8) !void {
         Out.print(
             "commands: g b cond bdel ben bdis watch unwatch x patch reg find xref\n" ++
                 "          s n line sline u f c run bt regs where threads thread\n" ++
-                "          modules maps breakpoints console info set show save quit\n",
+                "          modules maps breakpoints console info set show save quit\n" ++
+                "          java java-agent locals\n",
             .{},
         );
         return;
@@ -542,6 +552,36 @@ fn execute(ctx: *Ctx, line: []const u8) !void {
         }
         return;
     }
+    if (eql(name, "java") or eql(name, "jmethods")) {
+        ctx.modules.refreshPerf(ctx.dbg.pid);
+        Out.print("{d} JIT symbol(s)\n", .{ctx.modules.perf_symbols.items.len});
+        for (ctx.modules.perf_symbols.items) |sym| {
+            Out.print("0x{x:0>16} {s}\n", .{ sym.start, sym.name });
+        }
+        return;
+    }
+    if (eql(name, "java-agent") or eql(name, "jattach")) {
+        const res = java.loadAgentLive(ctx.allocator, &ctx.dbg, ctx.envp);
+        ctx.modules.refreshPerf(ctx.dbg.pid);
+        if (res == .loaded or res == .already) ctx.dbg.setPassSignals(true);
+        switch (res) {
+            .loaded => Out.print("java agent loaded ({d} JIT symbol(s))\n", .{ctx.modules.perf_symbols.items.len}),
+            .already => Out.print("java agent already loaded ({d} JIT symbol(s))\n", .{ctx.modules.perf_symbols.items.len}),
+            .no_agent => {
+                Out.print("java agent library not found (set REBUG_AGENT)\n", .{});
+                ctx.had_error = true;
+            },
+            .no_jcmd => {
+                Out.print("jcmd not found in PATH\n", .{});
+                ctx.had_error = true;
+            },
+            .failed => {
+                Out.print("java agent load failed\n", .{});
+                ctx.had_error = true;
+            },
+        }
+        return;
+    }
     if (eql(name, "maps") or eql(name, "map")) {
         for (ctx.modules.all_ranges.items) |r| {
             var perms: [3]u8 = .{ '-', '-', '-' };
@@ -607,6 +647,10 @@ fn execute(ctx: *Ctx, line: []const u8) !void {
             }
             ctx.dbg.setFollowForkChild(child);
             Out.print("follow-fork {s}\n", .{if (child) "child" else "parent"});
+        } else if (eql(key, "pass-signals") or eql(key, "pass_signals")) {
+            const on = eql(val, "on") or eql(val, "1") or eql(val, "true");
+            ctx.dbg.setPassSignals(on);
+            Out.print("pass-signals {s}\n", .{if (on) "on" else "off"});
         }
         return;
     }
@@ -616,6 +660,8 @@ fn execute(ctx: *Ctx, line: []const u8) !void {
             Out.print("follow-exec {s}\n", .{if (ctx.dbg.follow_exec) "on" else "off"});
         } else if (eql(key, "follow-fork")) {
             Out.print("follow-fork {s}\n", .{if (ctx.dbg.follow_fork_child) "child" else "parent"});
+        } else if (eql(key, "pass-signals")) {
+            Out.print("pass-signals {s}\n", .{if (ctx.dbg.pass_signals) "on" else "off"});
         }
         return;
     }

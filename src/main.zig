@@ -4,8 +4,9 @@ const linux = std.os.linux;
 const App = @import("app.zig").App;
 const batch = @import("batch.zig");
 const debugger = @import("debugger.zig");
+const java = @import("java.zig");
 
-const version = "0.9.0";
+const version = "1.0.0";
 
 pub fn main(init: std.process.Init.Minimal) !void {
     if (builtin.cpu.arch != .x86_64) @compileError("rebug currently supports x86_64 Linux only");
@@ -159,6 +160,25 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const env_view = init.environ.block.view().slice;
     const envp: [*:null]const ?[*:0]const u8 = @ptrCast(init.environ.block.slice.ptr);
 
+    var spawn_envp = envp;
+    var java_env: java.EnvOverride = .{};
+    defer java_env.deinit(allocator);
+
+    if (java_mode and core_path == null) {
+        if (attach_pid) |pid| {
+            const res = java.ensureAgent(allocator, pid, envp);
+            if (res != .loaded and res != .already) {
+                std.debug.print("rebug: java agent {s}\n", .{@tagName(res)});
+            }
+        } else if (target != null) {
+            if (java.findAgent(allocator, envp)) |agent_path| {
+                defer allocator.free(agent_path);
+                java_env = java.envWithAgent(allocator, envp, agent_path) catch .{};
+                if (java_env.list.len > 0) spawn_envp = java_env.envp();
+            }
+        }
+    }
+
     var resolved: ?[:0]const u8 = null;
     var argv: [*:null]const ?[*:0]const u8 = @ptrCast(&[_]?[*:0]const u8{null});
 
@@ -182,7 +202,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     if (cli_mode) {
-        const code = batch.repl(allocator, resolved, attach_pid, core_path, argv, envp, commands.items) catch |err| {
+        const code = batch.repl(allocator, resolved, attach_pid, core_path, argv, spawn_envp, java_mode, commands.items) catch |err| {
             std.debug.print("rebug: cli error: {s}\n", .{@errorName(err)});
             if (resolved) |r| allocator.free(r);
             return err;
@@ -193,7 +213,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     if (batch_mode) {
-        const code = batch.run(allocator, resolved, attach_pid, core_path, argv, envp, commands.items) catch |err| {
+        const code = batch.run(allocator, resolved, attach_pid, core_path, argv, spawn_envp, java_mode, commands.items) catch |err| {
             std.debug.print("rebug: batch error: {s}\n", .{@errorName(err)});
             if (resolved) |r| allocator.free(r);
             return err;
@@ -209,7 +229,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         attach_pid,
         core_path,
         argv,
-        envp,
+        spawn_envp,
         java_mode,
         minecraft,
     ) catch |err| {

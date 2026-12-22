@@ -129,6 +129,7 @@ pub const Thread = struct {
     pending_hit: ?u64 = null,
     stepping: bool = false,
     auto_resume: bool = false,
+    newly_discovered: bool = false,
 };
 
 pub const StopReason = union(enum) {
@@ -178,6 +179,8 @@ pub const Debugger = struct {
     last_reason: StopReason = .none,
     follow_exec: bool = true,
     follow_fork_child: bool = false,
+    passthrough_signals: bool = false,
+    pass_signals: bool = false,
     core_mode: bool = false,
     core_map_addr: usize = 0,
     core_map_len: usize = 0,
@@ -675,6 +678,10 @@ pub const Debugger = struct {
         self.follow_fork_child = on;
     }
 
+    pub fn setPassSignals(self: *Debugger, on: bool) void {
+        self.pass_signals = on;
+    }
+
     pub fn clearBreakpoints(self: *Debugger, allocator: std.mem.Allocator) void {
         for (self.breakpoints.items) |bp| {
             if (bp.cond) |c| allocator.free(c);
@@ -762,7 +769,9 @@ pub const Debugger = struct {
     }
 
     fn collectStop(self: *Debugger, tid: linux.pid_t, status: u32) !void {
+        const was_known = self.findThread(tid) != null;
         const t = try self.ensureThread(tid);
+        if (!was_known) t.newly_discovered = true;
         if (linux.W.IFEXITED(status)) {
             t.state = .exited;
             if (tid == self.pid) {
@@ -871,6 +880,20 @@ pub const Debugger = struct {
 
         const event = t.event;
 
+        if (t.newly_discovered) {
+            t.newly_discovered = false;
+            if (event == 0 and (t.stop_signal == @intFromEnum(linux.SIG.STOP) or t.stop_signal == @intFromEnum(linux.SIG.TRAP))) {
+                _ = linux.ptrace(linux.PTRACE.CONT, tid, 0, 0, 0);
+                self.markRunning(tid);
+                return .running;
+            }
+            if (event == linux.PTRACE.EVENT.STOP) {
+                _ = linux.ptrace(linux.PTRACE.CONT, tid, 0, 0, 0);
+                self.markRunning(tid);
+                return .running;
+            }
+        }
+
         if (self.takePendingDetach(tid)) {
             self.detachForkedChild(tid);
             return .running;
@@ -905,7 +928,7 @@ pub const Debugger = struct {
             if (linux.errno(rc) == .SUCCESS) {
                 const ntid: linux.pid_t = @intCast(msg);
                 const nt = try self.ensureThread(ntid);
-                nt.auto_resume = true;
+                if (nt.state != .running) nt.auto_resume = true;
                 if (self.watchpoints.items.len > 0) self.applyWatchpointsToTid(ntid) catch {};
             }
             _ = linux.ptrace(linux.PTRACE.CONT, tid, 0, 0, 0);
@@ -945,6 +968,33 @@ pub const Debugger = struct {
         if (t.stop_signal != @intFromEnum(linux.SIG.TRAP) and isTransparent(t.stop_signal)) {
             try self.resumeThread(tid, t.stop_signal);
             return .running;
+        }
+
+        if (self.passthrough_signals) {
+            if (event == linux.PTRACE.EVENT.STOP) {
+                _ = linux.ptrace(linux.PTRACE.CONT, tid, 0, 0, 0);
+                self.markRunning(tid);
+                return .running;
+            }
+            if (t.stop_signal != @intFromEnum(linux.SIG.STOP)) {
+                try self.resumeThread(tid, t.stop_signal);
+                return .running;
+            }
+        }
+
+        if (self.pass_signals) {
+            if (event == linux.PTRACE.EVENT.STOP) {
+                _ = linux.ptrace(linux.PTRACE.CONT, tid, 0, 0, 0);
+                self.markRunning(tid);
+                return .running;
+            }
+            if (event == 0 and
+                t.stop_signal != @intFromEnum(linux.SIG.TRAP) and
+                t.stop_signal != @intFromEnum(linux.SIG.STOP))
+            {
+                try self.resumeThread(tid, t.stop_signal);
+                return .running;
+            }
         }
 
         self.loadThread(tid);
@@ -996,6 +1046,42 @@ pub const Debugger = struct {
 
     pub fn stopReason(self: *Debugger) !StopReason {
         return self.last_reason;
+    }
+
+    pub fn beginAgentPump(self: *Debugger) !void {
+        if (self.state != .stopped) return;
+        try self.skipPendingAll();
+        if (self.state != .stopped) return;
+        self.passthrough_signals = true;
+        try self.resumeAll(0);
+        self.state = .running;
+    }
+
+    pub fn pumpAgentEvents(self: *Debugger) !enum { running, stopped } {
+        while (true) {
+            var status: u32 = 0;
+            const wr = linux.waitpid(-1, @ptrCast(&status), WALL | linux.W.NOHANG);
+            if (linux.errno(wr) != .SUCCESS) return Error.WaitFailed;
+            if (wr == 0) return .running;
+            const result = try self.processEvent(@intCast(wr), status);
+            if (result == .done) {
+                self.passthrough_signals = false;
+                return .stopped;
+            }
+        }
+    }
+
+    pub fn endAgentPump(self: *Debugger) !void {
+        self.passthrough_signals = false;
+        if (self.state != .running) return;
+        self.interrupt();
+        while (self.state == .running) {
+            var status: u32 = 0;
+            const wr = linux.waitpid(-1, @ptrCast(&status), WALL);
+            if (linux.errno(wr) != .SUCCESS) return Error.WaitFailed;
+            const result = try self.processEvent(@intCast(wr), status);
+            if (result == .done) break;
+        }
     }
 
     pub fn resumeAsync(self: *Debugger, sig: u8) !void {

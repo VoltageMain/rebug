@@ -8,3 +8,4 @@ zig-cache/
 .dSYM/
 .vscode/
 .idea/
+agent/librebug_agent.so

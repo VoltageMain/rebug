@@ -9,7 +9,7 @@ and parses ELF64 files without external dependencies.
 
 ## Status
 
-Development snapshot (`0.9.0`). Expect rough edges and an evolving interface.
+Stable release (`1.0.0`). Expect rough edges in new features and an evolving interface.
 
 ## Features
 
@@ -25,7 +25,8 @@ Development snapshot (`0.9.0`). Expect rough edges and an evolving interface.
 - DWARF local variables and parameters pane (`locals` / `Z`)
 - Source breakpoints by `file:line` and `b <file>:<line>`
 - ELF64 symbols from the main binary and all loaded modules (`.dynsym` / `.symtab`)
-- Java/Minecraft JIT symbols from `/tmp/perf-<pid>.map`
+- Java/Minecraft JIT symbols from the bundled JVMTI agent (`/tmp/rebug-java-<pid>.map`) and `/tmp/perf-<pid>.map`
+- Automatic JVMTI agent loading via `jcmd` when attaching with `--java`, and agent injection when spawning JVMs
 - Memory-map, module, thread, vector (XMM/YMM), patch and console panes
 - Stack annotations: return addresses, pointers and printable strings
 - Memory read/write, byte patching with patch history and revert
@@ -50,6 +51,16 @@ Requires Zig 0.17.1 or newer. Linux x86-64 only.
 ```sh
 zig build -Doptimize=ReleaseSafe
 ```
+
+Build the JVMTI Java agent (requires `gcc` and a JDK with `include/jvmti.h`;
+set `JAVA_HOME` if `javac` is not on `PATH`):
+
+```sh
+./agent/build.sh
+```
+
+This produces `agent/librebug_agent.so`. The release archive ships the built
+library next to the `rebug` binary.
 
 Run the test suite:
 
@@ -77,12 +88,22 @@ Attach to a running process:
 rebug -p <pid>
 ```
 
-Java / Minecraft mode (enables JIT symbol loading and the Java methods pane):
+Java / Minecraft mode (enables the Java methods pane and pass-through of JVM
+internal signals such as `SIGSEGV`):
 
 ```sh
 rebug --minecraft -p <pid>
 rebug --java -p <pid>
+rebug --java /usr/bin/java -jar app.jar
 ```
+
+On attach, rebug loads `librebug_agent.so` into the JVM with `jcmd
+JVMTI.agent_load` before taking control. For a spawned JVM, the agent path is
+injected through `JAVA_TOOL_OPTIONS`. The agent writes JIT method ranges to
+`/tmp/rebug-java-<pid>.map`, which rebug merges with `/tmp/perf-<pid>.map`.
+Agent discovery checks `REBUG_AGENT`, the directory of the `rebug` binary, and
+`agent/librebug_agent.so` in the current directory. You can also load it on
+demand from a debugger session with `java-agent`.
 
 Core dump inspection (read-only; TUI, CLI and batch):
 
@@ -120,9 +141,11 @@ rebug --batch -x session.rebug /path/to/program
 Script files contain one command per line; empty lines and lines starting with
 `#` are ignored.
 
-For JIT method names, the target JVM must expose a perf map at
-`/tmp/perf-<pid>.map` (for example via perf-map-agent). Native modules are
-resolved from `/proc/<pid>/maps` and their ELF dynamic symbols automatically.
+Native modules are resolved from `/proc/<pid>/maps` and their ELF dynamic
+symbols automatically. If the JVMTI agent cannot be loaded, rebug still reads
+`/tmp/perf-<pid>.map` (for example from perf-map-agent). Java symbols can be
+addressed by method name, class name, or dotted display names such as
+`pkg.Class.method`.
 
 ### Key bindings
 
@@ -164,7 +187,8 @@ While the program is running, `Ctrl-C` interrupts it.
 
 The plain CLI supports the same commands as batch mode plus text output helpers:
 `help`, `info`, `modules`, `maps`, `breakpoints`, `disasm <addr> [count]`,
-`console`, `set follow-exec on|off`, and `show follow-exec`.
+`console`, `java`, `java-agent`, `set follow-exec on|off`,
+`set pass-signals on|off`, `show follow-exec`, and `show pass-signals`.
 
 Target output is captured in CLI mode and can be printed with `console`.
 
@@ -197,14 +221,17 @@ xref <addr|symbol>     find code references to an address
 threads                list threads and names
 set follow-exec on|off follow exec events
 set follow-fork parent|child  choose forked process to follow
-show follow-exec | show follow-fork  show settings
+set pass-signals on|off  pass program signals (auto-enabled for Java mode)
+show follow-exec | show follow-fork | show pass-signals  show settings
 save <file>            save breakpoints/watchpoints
 load <file>            load commands from a file
 u | until [addr]       run until cursor or address
 f | finish             run until return
 c | continue           continue execution
 maps | modules         refresh / show memory map or modules
-java | reload          refresh JIT symbols and modules
+java | jmethods        refresh / list JIT methods
+java-agent | jattach   load the JVMTI agent into the stopped process
+reload                 refresh modules and JIT symbols
 threads                show threads
 copy [addr]            copy address with OSC 52
 reset                  reset view to RIP
@@ -223,12 +250,15 @@ src/app.zig        TUI application, panes and command handling
 src/term.zig       raw terminal, ANSI screen buffer and key decoding
 src/debugger.zig   ptrace, threads, breakpoints, watchpoints and memory
 src/elf.zig        ELF64 parser, segments, sections, symbols
-src/modules.zig    /proc/pid/maps modules, .dynsym and perf-map symbols
+src/modules.zig    /proc/pid/maps modules, .dynsym and perf/JVMTI map symbols
+src/java.zig       JVMTI agent discovery, jcmd loading and spawn env injection
 src/unwind.zig     .eh_frame CIE/FDE parsing and stack unwinding
 src/dwarf.zig      DWARF .debug_line, .debug_info locals and types
 src/locals.zig     local variable location evaluation and formatting
 src/batch.zig      headless command/script runner
 src/disasm.zig     x86-64 instruction decoder and Intel-syntax formatter
+agent/rebug_agent.c JVMTI native agent for Java compiled-method maps
+agent/build.sh     builds agent/librebug_agent.so
 ```
 
 ## Core dumps
@@ -247,6 +277,8 @@ search all work in core mode. The core session is read-only.
 - Follow-exec is supported
 - Core dump sessions are read-only (no live stepping/breakpoints)
 - Inferior stdin is connected to `/dev/null`
+- Java agent loading needs `jcmd` from a JDK on `PATH` and a built `librebug_agent.so`
+- Java mode passes program signals to the JVM by default (disable with `set pass-signals off`)
 
 ## License
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const linux = std.os.linux;
 const elfmod = @import("elf.zig");
 const debugger = @import("debugger.zig");
 const dwarf = @import("dwarf.zig");
@@ -49,6 +50,7 @@ pub const Modules = struct {
     maps_data: []u8 = &.{},
     perf_symbols: std.ArrayList(PerfSymbol) = .empty,
     perf_data: []u8 = &.{},
+    java_data: []u8 = &.{},
     perf_loaded: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) Modules {
@@ -68,6 +70,7 @@ pub const Modules = struct {
         if (self.maps_data.len > 0) self.allocator.free(self.maps_data);
         self.perf_symbols.deinit(self.allocator);
         if (self.perf_data.len > 0) self.allocator.free(self.perf_data);
+        if (self.java_data.len > 0) self.allocator.free(self.java_data);
         self.* = undefined;
     }
 
@@ -86,12 +89,6 @@ pub const Modules = struct {
     }
 
     pub fn refreshPerf(self: *Modules, pid: i32) void {
-        self.perf_symbols.clearRetainingCapacity();
-        if (self.perf_data.len > 0) {
-            self.allocator.free(self.perf_data);
-            self.perf_data = &.{};
-        }
-        self.perf_loaded = false;
         self.loadPerf(pid);
     }
 
@@ -113,6 +110,10 @@ pub const Modules = struct {
         if (self.perf_data.len > 0) {
             self.allocator.free(self.perf_data);
             self.perf_data = &.{};
+        }
+        if (self.java_data.len > 0) {
+            self.allocator.free(self.java_data);
+            self.java_data = &.{};
         }
         self.perf_loaded = false;
     }
@@ -213,12 +214,30 @@ pub const Modules = struct {
     }
 
     fn loadPerf(self: *Modules, pid: i32) void {
+        self.perf_symbols.clearRetainingCapacity();
+        if (self.perf_data.len > 0) {
+            self.allocator.free(self.perf_data);
+            self.perf_data = &.{};
+        }
+        if (self.java_data.len > 0) {
+            self.allocator.free(self.java_data);
+            self.java_data = &.{};
+        }
+
         var path_buf: [64]u8 = @splat(0);
-        const path = std.fmt.bufPrint(&path_buf, "/tmp/perf-{d}.map", .{pid}) catch return;
-        const data = debugger.Debugger.readFileAlloc(self.allocator, path, 64 * 1024 * 1024) catch return;
-        self.perf_data = data;
-        parsePerf(self.allocator, data, &self.perf_symbols) catch {};
+        if (std.fmt.bufPrint(&path_buf, "/tmp/perf-{d}.map", .{pid})) |path| {
+            self.readPerfFile(path, &self.perf_data);
+        } else |_| {}
+        if (std.fmt.bufPrint(&path_buf, "/tmp/rebug-java-{d}.map", .{pid})) |path| {
+            self.readPerfFile(path, &self.java_data);
+        } else |_| {}
         self.perf_loaded = self.perf_symbols.items.len > 0;
+    }
+
+    fn readPerfFile(self: *Modules, path: []const u8, data_out: *[]u8) void {
+        const data = debugger.Debugger.readFileAlloc(self.allocator, path, 64 * 1024 * 1024) catch return;
+        data_out.* = data;
+        parsePerf(self.allocator, data, &self.perf_symbols) catch {};
     }
 
     pub fn lookupName(self: *Modules, addr: u64) ?Hit {
@@ -276,12 +295,12 @@ pub const Modules = struct {
     pub fn lookupAddressLoose(self: *Modules, name: []const u8) ?u64 {
         if (self.lookupAddress(name)) |addr| return addr;
         for (self.perf_symbols.items) |sym| {
-            if (std.mem.endsWith(u8, sym.name, name)) return sym.start;
+            if (looseMatch(sym.name, name)) return sym.start;
         }
         for (self.files.items) |f| {
             const elf = if (f.elf) |*e| e else continue;
             for (elf.symbols) |sym| {
-                if (std.mem.endsWith(u8, sym.name, name)) return f.base + sym.value;
+                if (looseMatch(sym.name, name)) return f.base + sym.value;
             }
         }
         return null;
@@ -333,6 +352,21 @@ pub const Modules = struct {
     }
 };
 
+fn looseMatch(sym_name: []const u8, query: []const u8) bool {
+    if (query.len == 0) return false;
+    if (std.mem.indexOf(u8, sym_name, query) != null) return true;
+
+    var pos: usize = 0;
+    var it = std.mem.tokenizeAny(u8, query, ".:/;$<>()[]");
+    var any = false;
+    while (it.next()) |token| {
+        any = true;
+        const found = std.mem.indexOfPos(u8, sym_name, pos, token) orelse return false;
+        pos = found + token.len;
+    }
+    return any;
+}
+
 fn parsePerf(allocator: std.mem.Allocator, data: []const u8, out: *std.ArrayList(PerfSymbol)) !void {
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |line| {
@@ -364,6 +398,43 @@ test "parse perf map" {
     try std.testing.expectEqual(@as(u64, 0x7f00), list.items[0].start);
     try std.testing.expectEqualStrings("Lfoo;bar()V", list.items[0].name);
     try std.testing.expectEqual(@as(u64, 0x7f10), list.items[1].start);
+}
+
+fn writeTempFile(path: []const u8, data: []const u8) !void {
+    var buf: [128]u8 = undefined;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const z: [*:0]const u8 = @ptrCast(&buf);
+    const rc = linux.openat(linux.AT.FDCWD, z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return error.FileCreateFailed;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    _ = linux.write(fd, data.ptr, data.len);
+}
+
+test "loose match handles java symbols and dotted names" {
+    try std.testing.expect(looseMatch("Ljava/lang/String;hashCode()I", "hashCode"));
+    try std.testing.expect(looseMatch("LJSleep;work(I)J", "work"));
+    try std.testing.expect(looseMatch("LJSleep;work(I)J", "JSleep.work"));
+    try std.testing.expect(looseMatch("Lpkg/Class;method()V", "pkg.Class.method"));
+    try std.testing.expect(!looseMatch("LJSleep;work(I)J", "sleep"));
+}
+
+test "load both perf and java maps" {
+    const alloc = std.testing.allocator;
+    const perf_path = "/tmp/perf-999991.map";
+    const java_path = "/tmp/rebug-java-999991.map";
+    try writeTempFile(perf_path, "1000 10 native_sym\n");
+    try writeTempFile(java_path, "2000 20 LJSleep;work(I)J\n");
+    defer _ = linux.unlink(@ptrCast(perf_path.ptr));
+    defer _ = linux.unlink(@ptrCast(java_path.ptr));
+
+    var mods = Modules.init(alloc);
+    defer mods.deinit();
+    mods.loadPerf(999991);
+    try std.testing.expectEqual(@as(usize, 2), mods.perf_symbols.items.len);
+    try std.testing.expectEqual(@as(?u64, 0x2000), mods.lookupAddressLoose("work"));
+    try std.testing.expectEqual(@as(?u64, 0x1000), mods.lookupAddressLoose("native_sym"));
 }
 
 test "modules declarations" {

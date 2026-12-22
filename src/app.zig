@@ -7,6 +7,7 @@ const disasm = @import("disasm.zig");
 const modulesmod = @import("modules.zig");
 const unwind = @import("unwind.zig");
 const localsmod = @import("locals.zig");
+const java = @import("java.zig");
 
 const Focus = enum {
     disasm,
@@ -103,6 +104,7 @@ pub const App = struct {
 
         var dbg = debugger.Debugger.init(allocator);
         errdefer dbg.deinit(allocator);
+        dbg.setPassSignals(java_mode);
 
         var data: []u8 = undefined;
         var elf: elfmod.Elf = undefined;
@@ -201,6 +203,7 @@ pub const App = struct {
     ) !App {
         var dbg = debugger.Debugger.init(allocator);
         errdefer dbg.deinit(allocator);
+        dbg.setPassSignals(java_mode);
 
         const exe_path = try dbg.loadCore(core_path, if (exe_override) |e| e else null);
         errdefer allocator.free(exe_path);
@@ -1283,6 +1286,10 @@ pub const App = struct {
                 }
                 self.dbg.setFollowForkChild(child);
                 self.setStatusFmt("follow-fork {s}", .{if (child) "child" else "parent"});
+            } else if (std.mem.eql(u8, key, "pass-signals") or std.mem.eql(u8, key, "pass_signals")) {
+                const on = std.mem.eql(u8, val, "on") or std.mem.eql(u8, val, "1") or std.mem.eql(u8, val, "true");
+                self.dbg.setPassSignals(on);
+                self.setStatusFmt("pass-signals {s}", .{if (on) "on" else "off"});
             } else {
                 self.setStatusFmt("unknown setting: {s}", .{key});
             }
@@ -1294,6 +1301,8 @@ pub const App = struct {
                 self.setStatusFmt("follow-exec {s}", .{if (self.dbg.follow_exec) "on" else "off"});
             } else if (std.mem.eql(u8, key, "follow-fork")) {
                 self.setStatusFmt("follow-fork {s}", .{if (self.dbg.follow_fork_child) "child" else "parent"});
+            } else if (std.mem.eql(u8, key, "pass-signals")) {
+                self.setStatusFmt("pass-signals {s}", .{if (self.dbg.pass_signals) "on" else "off"});
             }
             return;
         }
@@ -1369,6 +1378,31 @@ pub const App = struct {
             self.refreshModules();
             self.bottom = .java;
             self.setStatusFmt("{d} JIT methods", .{self.modules.perf_symbols.items.len});
+            return;
+        }
+        if (std.mem.eql(u8, name, "java-agent") or std.mem.eql(u8, name, "jattach")) {
+            if (self.coreBlocked()) return;
+            if (self.dbg.state != .stopped) {
+                self.setStatus("process is not running");
+                return;
+            }
+            const res = java.loadAgentLive(self.allocator, &self.dbg, self.spawn_envp);
+            if (res == .loaded or res == .already) {
+                self.java_mode = true;
+                self.dbg.setPassSignals(true);
+                self.modules.refreshPerf(self.dbg.pid);
+                self.bottom = .java;
+                if (self.dbg.state == .stopped) {
+                    self.cursor = self.dbg.regs.rip;
+                    self.hex_addr = self.cursor & ~@as(u64, 0xF);
+                }
+                self.setStatusFmt("java agent {s} ({d} JIT methods)", .{
+                    if (res == .loaded) "loaded" else "already loaded",
+                    self.modules.perf_symbols.items.len,
+                });
+            } else {
+                self.setStatusFmt("java agent: {s}", .{@tagName(res)});
+            }
             return;
         }
         if (std.mem.eql(u8, name, "restart") or std.mem.eql(u8, name, "rerun")) {
@@ -2449,7 +2483,7 @@ pub const App = struct {
         if (self.modules.perf_symbols.items.len == 0) {
             s.moveTo(l.bottom_y + 1, 1);
             s.fg(term.Color.dim);
-            const hint = "no /tmp/perf-<pid>.map - use perf-map-agent or HotSpot perf map support";
+            const hint = "no JIT map - start with --java, run java-agent, or use perf-map-agent";
             s.raw(hint[0..@min(hint.len, inner_w)]);
             s.reset();
             return;
